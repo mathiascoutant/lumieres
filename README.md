@@ -24,6 +24,14 @@ cd app && nvm use && npm install && npx expo start
 
 Scanne ensuite le QR code avec Expo Go. L'app trouve seule le serveur quand il tourne sur le même ordinateur que `expo start`. Sinon, renseigne son adresse dans Réglages. Node 22.13 ou plus récent est nécessaire.
 
+**Sur un autre Mac :** le serveur démarre avec les appareils, les scènes et la salle de `backend/config/show.json` s'il n'a encore ni appareil ni scène. Pour y mettre la configuration actuelle avant un envoi sur GitHub :
+
+```bash
+cp backend/data/show.json backend/config/show.json
+```
+
+Les sons (`backend/data/sounds/`), la liaison Spotify et `backend/.env` ne sont pas sur GitHub : copie les sons à la main et relie Spotify depuis l'app. N'allume qu'un seul serveur à la fois, sinon les deux pilotent la même carte.
+
 ## Carte ESP32-S3
 
 Carte : Waveshare ESP32-S3-RS485-CAN. Le code est dans `firmware/lumieres_dmx/`.

@@ -22,7 +22,7 @@ func newDetectionServer(t *testing.T, gateway string) (*Server, *store.Store) {
 	t.Helper()
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "catalog-index.json"), catalogIndex)
-	st := store.Open("", "", filepath.Join(dir, "show.json"))
+	st := store.Open("", "", filepath.Join(dir, "show.json"), nil)
 	an, err := artnet.New()
 	if err != nil {
 		t.Fatal(err)

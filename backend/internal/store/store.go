@@ -60,7 +60,8 @@ type Store struct {
 }
 
 // Open loads the local copy, then tries MongoDB without blocking the start for long.
-func Open(uri, dbName, cachePath string) *Store {
+// seed is the show shipped with the project, used on a computer that has none yet.
+func Open(uri, dbName, cachePath string, seed []byte) *Store {
 	s := &Store{
 		cachePath: cachePath, uri: uri, dbName: dbName, wake: make(chan struct{}, 1),
 		d: data{
@@ -72,7 +73,43 @@ func Open(uri, dbName, cachePath string) *Store {
 	}
 	s.readCache()
 	s.syncOnce()
+	if len(s.d.Fixtures) == 0 && len(s.d.Scenes) == 0 && len(seed) > 0 {
+		s.plant(seed)
+	}
 	return s
+}
+
+// plant installs the shipped show. It goes to MongoDB only when MongoDB was read
+// and found empty: otherwise it could overwrite a newer show stored there.
+func (s *Store) plant(seed []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.decodeLocked(seed); err != nil {
+		log.Printf("store: configuration fournie illisible: %v", err)
+		return
+	}
+	s.d.Dirty = map[string]bool{}
+	if s.loaded {
+		for id := range s.d.Fixtures {
+			s.d.Dirty[collFixtures+"/"+id] = true
+		}
+		for id := range s.d.Scenes {
+			s.d.Dirty[collScenes+"/"+id] = true
+		}
+		for id := range s.d.Profiles {
+			s.d.Dirty[collProfiles+"/"+id] = true
+		}
+		for id := range s.d.Barcodes {
+			s.d.Dirty[collBarcodes+"/"+id] = true
+		}
+		for id := range s.d.Sounds {
+			s.d.Dirty[collSounds+"/"+id] = true
+		}
+		s.d.Dirty[collConfig+"/"+idStage] = true
+		s.d.Dirty[collConfig+"/"+idSettings] = true
+	}
+	s.writeCacheLocked()
+	log.Printf("store: configuration du projet chargée (%d appareils, %d scènes)", len(s.d.Fixtures), len(s.d.Scenes))
 }
 
 // OnReload registers a callback fired when MongoDB data replaces the local copy.
@@ -320,10 +357,15 @@ func (s *Store) readCache() {
 	if err != nil {
 		return
 	}
+	if err := s.decodeLocked(raw); err != nil {
+		log.Printf("store: copie locale illisible: %v", err)
+	}
+}
+
+func (s *Store) decodeLocked(raw []byte) error {
 	var d data
 	if err := json.Unmarshal(raw, &d); err != nil {
-		log.Printf("store: copie locale illisible: %v", err)
-		return
+		return err
 	}
 	if d.Fixtures != nil {
 		s.d.Fixtures = d.Fixtures
@@ -347,6 +389,7 @@ func (s *Store) readCache() {
 	if d.Dirty != nil {
 		s.d.Dirty = d.Dirty
 	}
+	return nil
 }
 
 func (s *Store) writeCacheLocked() {

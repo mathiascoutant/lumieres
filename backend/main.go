@@ -16,6 +16,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"lumieres/backend/config"
 	"lumieres/backend/internal/announce"
 	"lumieres/backend/internal/api"
 	"lumieres/backend/internal/artnet"
@@ -30,7 +31,7 @@ func main() {
 	dataDir := envOr("DATA_DIR", "data")
 	port := envOr("PORT", "8080")
 
-	st := store.Open(os.Getenv("MONGO_URI"), envOr("MONGO_DB", "lumieres"), filepath.Join(dataDir, "show.json"))
+	st := store.Open(os.Getenv("MONGO_URI"), envOr("MONGO_DB", "lumieres"), filepath.Join(dataDir, "show.json"), config.Show)
 	en := engine.New()
 	an, err := artnet.New()
 	if err != nil {
