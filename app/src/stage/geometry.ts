@@ -20,6 +20,17 @@ const TBAR_RISE = 0.35;
 /** Fixtures hang under the bars. */
 const HANG = 0.22;
 
+/** Wall left on each side of the stage, up to the hall's own walls. */
+const BESIDE_STAGE = 0.75;
+
+/** The hall as it is built: a nave as wide as the stage wall, then a lower aisle on its right. */
+export function hallEdges(stage: Stage) {
+  const nave = stage.stageWidth / 2 + BESIDE_STAGE;
+  const aisle = stage.roomWidth - 2 * nave;
+  if (aisle < 1.5) return { left: -stage.roomWidth / 2, nave: stage.roomWidth / 2, right: stage.roomWidth / 2, hasAisle: false };
+  return { left: -nave, nave, right: nave + aisle, hasAisle: true };
+}
+
 /** The three bars of the LT3: central bar, and the T on top of each tripod. */
 export function trussBars(stage: Stage): Bar[] {
   const t = stage.truss;
@@ -55,7 +66,7 @@ export function aimDirection(tiltDeg: number, panDeg: number, out = new THREE.Ve
 /** A sensible starting aim once a fixture lands somewhere. */
 export function defaultAim(mount: Mount, category: Fixture['category']): { tilt: number; pan: number } {
   if (category === 'fog') return { tilt: 90, pan: 0 };
-  if (category === 'laser') return { tilt: 80, pan: 0 };
+  if (category === 'laser') return { tilt: 73, pan: 0 };
   return mount === 'floor' ? { tilt: 150, pan: 0 } : { tilt: 42, pan: 0 };
 }
 

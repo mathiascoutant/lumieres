@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Lumières",
+    "name": "Lumieres",
     "slug": "lumieres",
     "version": "1.0.0",
     "orientation": "default",
@@ -9,7 +9,15 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.lumieres.dmx",
-      "requireFullScreen": false
+      "requireFullScreen": false,
+      "infoPlist": {
+        "CFBundleDisplayName": "Lumières",
+        "NSLocalNetworkUsageDescription": "Lumières se connecte à ton Mac, qui commande les projecteurs et les sons.",
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": true
+        },
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
       "adaptiveIcon": {
@@ -18,7 +26,8 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "permissions": []
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -29,10 +38,25 @@
         "expo-camera",
         {
           "cameraPermission": "Lumières utilise la caméra pour scanner le code-barres de tes appareils.",
-          "recordAudioAndroid": false
+          "recordAudioAndroid": false,
+          "microphonePermission": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Lumières utilise tes photos pour les icônes de tes sons.",
+          "cameraPermission": false,
+          "microphonePermission": false
         }
       ],
       "expo-font"
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "ea53a5b6-3ea4-42b1-a23d-142d56b653c1"
+      }
+    },
+    "owner": "mathiascoutant"
   }
 }

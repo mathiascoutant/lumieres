@@ -83,10 +83,10 @@ export function ChannelListEditor({ channels, onChange }: { channels: Channel[];
 
 const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: 2, backgroundColor: colors.surface2, borderRadius: radius.sm, paddingLeft: space.sm, paddingVertical: 4 },
-  num: { width: 24, color: colors.textMute, fontSize: 13, fontVariant: ['tabular-nums'] },
+  num: { width: 26, color: colors.textMute, fontSize: 13, fontVariant: ['tabular-nums'] },
   label: { color: colors.text, fontSize: 15, paddingVertical: 2, minHeight: 28 },
   type: { flexDirection: 'row', alignItems: 'center', gap: 2, minHeight: 22, alignSelf: 'flex-start' },
   scrim: { flex: 1, backgroundColor: colors.scrim, alignItems: 'center', justifyContent: 'center', padding: space.xl },
-  sheet: { backgroundColor: colors.surface2, borderRadius: radius.lg, width: '100%', maxWidth: 360, maxHeight: '88%', paddingVertical: space.sm },
+  sheet: { backgroundColor: colors.surface, borderRadius: radius.lg, width: '100%', maxWidth: 360, maxHeight: '88%', paddingVertical: space.sm },
   option: { minHeight: 44, justifyContent: 'center', paddingHorizontal: space.lg },
 });

@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 
 import { api } from '../lib/api';
 import { useApp } from '../lib/store';
 import { colors, radius, space, type } from '../theme';
 import { DetectedDevice, DetectionReport } from '../types';
-import { Button, EmptyState, Icon, IconButton, Notice, Section } from '../ui';
+import { Button, EmptyState, Notice, Page, PageHeader, Row, Section } from '../ui';
 
 const POLL_MS = 800;
 /** A scan on a healthy line takes seconds. Past this, the gateway is not answering as it should. */
@@ -89,11 +89,8 @@ export function DetectPanel({ startScan }: { startScan: boolean }) {
   const toAdd = devices.filter((d) => !addedId(d));
 
   return (
-    <ScrollView contentContainerStyle={styles.content}>
-      <View style={styles.header}>
-        <IconButton icon="arrow-left" label="Retour" onPress={back} />
-        <Text numberOfLines={1} style={[type.title, { flex: 1 }]}>Appareils détectés</Text>
-      </View>
+    <Page form>
+      <PageHeader title="Appareils détectés" onBack={back} />
 
       {error ? <Notice tone="danger">{error}</Notice> : null}
 
@@ -111,21 +108,12 @@ export function DetectPanel({ startScan }: { startScan: boolean }) {
         <Section title={scanning ? `Trouvés pour l'instant (${devices.length})` : `${devices.length} appareil${devices.length > 1 ? 's' : ''} trouvé${devices.length > 1 ? 's' : ''}`}>
           {devices.map((d) => {
             const added = !!addedId(d);
+            const range = d.address ? `DMX ${d.address}–${d.address + Math.max(d.footprint, 1) - 1}` : 'Sans adresse';
             return (
-              <Pressable key={d.uid} accessibilityRole="button" accessibilityLabel={`${deviceTitle(d)}, adresse ${d.address}`}
-                disabled={added} onPress={() => add(d)}
-                style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.surface3 }]}>
-                <Icon name={d.match ? 'check-decagram-outline' : 'help-circle-outline'} size={22} color={d.match ? colors.success : colors.warning} />
-                <View style={{ flex: 1 }}>
-                  <Text numberOfLines={1} style={type.body}>{deviceTitle(d)}</Text>
-                  <Text numberOfLines={2} style={type.caption}>
-                    {d.address ? `DMX ${d.address}–${d.address + Math.max(d.footprint, 1) - 1}` : 'Sans adresse'}
-                    {d.personalityName ? ` · ${d.personalityName}` : ''}
-                    {!d.match && !added ? ' · Fiche à choisir' : ''}
-                  </Text>
-                </View>
-                {added ? <Text style={styles.added}>Déjà ajouté</Text> : <Text style={styles.addLabel}>Ajouter</Text>}
-              </Pressable>
+              <Row key={d.uid} title={deviceTitle(d)} disabled={added} onPress={() => add(d)}
+                icon={d.match ? 'check-decagram' : 'help-circle'} iconColor={d.match ? colors.success : colors.warning}
+                caption={[range, d.personalityName, !d.match && !added ? 'Fiche à choisir' : ''].filter(Boolean).join(' · ')}
+                right={<Text style={added ? styles.added : styles.addLabel}>{added ? 'Déjà ajouté' : 'Ajouter'}</Text>} />
             );
           })}
         </Section>
@@ -149,18 +137,12 @@ export function DetectPanel({ startScan }: { startScan: boolean }) {
       ) : null}
       <Button icon="plus" label="Ajouter à la main" onPress={addByHand} />
       <Button icon="refresh" label={report ? 'Relancer la recherche' : 'Lancer la recherche'} disabled={scanning} onPress={scan} />
-    </ScrollView>
+    </Page>
   );
 }
 
 const styles = StyleSheet.create({
-  content: { padding: space.lg, gap: space.md , width: '100%', maxWidth: 720, alignSelf: 'center' },
-  header: { flexDirection: 'row', alignItems: 'center', gap: space.xs, marginLeft: -space.md },
-  scanning: { flexDirection: 'row', alignItems: 'center', gap: space.md, backgroundColor: colors.surface2, borderRadius: radius.sm, padding: space.md },
-  row: {
-    backgroundColor: colors.surface2, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: space.sm, minHeight: 56,
-    flexDirection: 'row', alignItems: 'center', gap: space.md,
-  },
+  scanning: { flexDirection: 'row', alignItems: 'center', gap: space.md, backgroundColor: colors.surface, borderRadius: radius.md, padding: space.lg },
   added: { color: colors.textMute, fontSize: 13, fontWeight: '500' },
   addLabel: { color: colors.accent, fontSize: 14, fontWeight: '600' },
 });

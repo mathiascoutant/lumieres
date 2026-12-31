@@ -3,3 +3,4 @@
 backend/data/
 backend/lumieres
 firmware/.pio/
+firmware/*.bin

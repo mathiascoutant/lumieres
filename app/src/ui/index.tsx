@@ -3,15 +3,74 @@ import { LinearGradient } from 'expo-linear-gradient';
 import React, { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, GestureResponderEvent, KeyboardTypeOptions, LayoutChangeEvent, PanResponder, Pressable,
-  StyleProp, StyleSheet, Switch, Text, TextInput, View, ViewStyle,
+  ScrollView, StyleProp, StyleSheet, Switch, Text, TextInput, View, ViewStyle,
 } from 'react-native';
 
-import { colors, radius, space, touch, type } from '../theme';
+import { colors, page, radius, space, touch, type } from '../theme';
+
+/** A screen: one scrolling column, readable even when the space is wide. */
+export function Page({ children, form }: { children: ReactNode; form?: boolean }) {
+  return (
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={[styles.page, form && styles.form]} keyboardShouldPersistTaps="handled"
+      automaticallyAdjustKeyboardInsets showsVerticalScrollIndicator={false}>
+      {children}
+    </ScrollView>
+  );
+}
+
+/** Title of a screen. With a way back, it is a page opened from another one. */
+export function PageHeader({ title, onBack, backLabel = 'Retour', children }: {
+  title: string; onBack?: () => void; backLabel?: string; children?: ReactNode;
+}) {
+  return (
+    <View style={styles.pageHeader}>
+      {onBack ? <IconButton icon="arrow-left" label={backLabel} onPress={onBack} style={{ backgroundColor: colors.surface2 }} /> : null}
+      <Text accessibilityRole="header" numberOfLines={1} style={[onBack ? type.title : type.display, { flex: 1 }]}>{title}</Text>
+      {children}
+    </View>
+  );
+}
+
+/** A card opening on touch, for what is set once and then left alone. */
+export function Disclosure({ icon, title, summary, children }: { icon: string; title: string; summary?: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <View style={styles.disclosure}>
+      <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ expanded: open }} onPress={() => setOpen(!open)}
+        style={({ pressed }) => [styles.disclosureHead, pressed && { backgroundColor: colors.surface2 }]}>
+        <View style={styles.disclosureIcon}><Icon name={icon} size={20} color={colors.text} /></View>
+        <View style={{ flex: 1 }}>
+          <Text style={type.strong}>{title}</Text>
+          {summary && !open ? <Text numberOfLines={1} style={type.caption}>{summary}</Text> : null}
+        </View>
+        <Icon name={open ? 'chevron-up' : 'chevron-down'} size={22} color={colors.textMute} />
+      </Pressable>
+      {open ? <View style={styles.disclosureBody}>{children}</View> : null}
+    </View>
+  );
+}
+
+/** A line of a list leading somewhere. */
+export function Row({ icon, iconColor = colors.textDim, title, caption, onPress, right, disabled }: {
+  icon?: string; iconColor?: string; title: string; caption?: string; onPress?: () => void; right?: ReactNode; disabled?: boolean;
+}) {
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={title} disabled={disabled} onPress={onPress}
+      style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.surface2 }]}>
+      {icon ? <Icon name={icon} size={22} color={iconColor} /> : null}
+      <View style={{ flex: 1 }}>
+        <Text numberOfLines={2} style={type.body}>{title}</Text>
+        {caption ? <Text numberOfLines={2} style={type.caption}>{caption}</Text> : null}
+      </View>
+      {right ?? <Icon name="chevron-right" size={22} color={colors.textMute} />}
+    </Pressable>
+  );
+}
 
 export type IconName = React.ComponentProps<typeof MaterialCommunityIcons>['name'];
 
 export function Icon({ name, size = 20, color = colors.textDim }: { name: string; size?: number; color?: string }) {
-  return <MaterialCommunityIcons name={name as IconName} size={size} color={color} />;
+  return <MaterialCommunityIcons accessibilityElementsHidden importantForAccessibility="no" name={name as IconName} size={size} color={color} />;
 }
 
 type ButtonKind = 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -32,11 +91,11 @@ export function Button({
       onPress={onPress}
       style={({ pressed }) => [
         styles.button,
-        compact && { paddingHorizontal: space.md },
+        compact && styles.buttonCompact,
         kind === 'primary' && { backgroundColor: colors.accent },
         kind === 'secondary' && { backgroundColor: colors.surface3 },
         kind === 'danger' && { backgroundColor: colors.dangerSoft },
-        pressed && { opacity: 0.72 },
+        pressed && styles.pressed,
         disabled && { opacity: 0.42 },
         style,
       ]}
@@ -90,7 +149,7 @@ export function Chip({
         styles.chip,
         tone === 'included' && { borderColor: colors.textMute },
         active && { backgroundColor: colors.accent, borderColor: colors.accent },
-        pressed && { opacity: 0.72 },
+        pressed && styles.pressed,
       ]}
     >
       {dot ? <View style={[styles.dot, { backgroundColor: dot }]} /> : null}
@@ -108,9 +167,9 @@ export function Card({ children, style }: { children: ReactNode; style?: StylePr
 
 export function Section({ title, right, children }: { title: string; right?: ReactNode; children: ReactNode }) {
   return (
-    <View style={{ gap: space.sm }}>
+    <View style={{ gap: space.md }}>
       <View style={styles.sectionHead}>
-        <Text style={styles.sectionTitle}>{title}</Text>
+        <Text accessibilityRole="header" style={styles.sectionTitle}>{title}</Text>
         {right}
       </View>
       {children}
@@ -160,7 +219,7 @@ export function ToggleRow({ label, helper, value, onChange }: { label: string; h
         <Text style={type.body}>{label}</Text>
         {helper ? <Text style={type.caption}>{helper}</Text> : null}
       </View>
-      <Switch accessibilityLabel={label} value={value} onValueChange={onChange} trackColor={{ true: colors.accent, false: colors.surface3 }} thumbColor="#fff" />
+      <Switch accessibilityLabel={label} value={value} onValueChange={onChange} trackColor={{ true: colors.success, false: colors.surface3 }} thumbColor="#fff" />
     </View>
   );
 }
@@ -310,7 +369,7 @@ export function Slider({
             <View pointerEvents="none" style={[styles.colorThumb, { left: `${ratio * 100}%` }]} />
           </Pressable>
         ) : (
-          <Pressable onPress={onTap} style={[styles.fader, compact && { height: 40 }]}>
+          <Pressable onPress={onTap} style={[styles.fader, compact && { height: 48 }]}>
             <View pointerEvents="none" style={[styles.faderFill, { width: `${ratio * 100}%` }, tint ? { backgroundColor: tint, opacity: 0.55 } : null]} />
             <View pointerEvents="none" style={[styles.faderEdge, { left: `${ratio * 100}%` }]} />
             <View pointerEvents="none" style={styles.faderText}>
@@ -346,43 +405,56 @@ export function Notice({ tone = 'info', icon, children }: { tone?: 'info' | 'war
 }
 
 const styles = StyleSheet.create({
+  page: { padding: page, paddingBottom: space.xxl, gap: space.xl },
+  form: { width: '100%', maxWidth: 720, alignSelf: 'center' },
+  pageHeader: { flexDirection: 'row', alignItems: 'center', gap: space.md, minHeight: 48 },
+  pressed: { opacity: 0.8, transform: [{ scale: 0.97 }] },
+  disclosure: { backgroundColor: colors.surface, borderRadius: radius.lg, overflow: 'hidden' },
+  disclosureHead: { flexDirection: 'row', alignItems: 'center', gap: space.md, padding: space.lg, minHeight: 72 },
+  disclosureIcon: { width: 40, height: 40, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface3 },
+  disclosureBody: { paddingHorizontal: space.lg, paddingBottom: space.lg, paddingTop: space.xs, gap: space.lg },
+  row: {
+    minHeight: 60, backgroundColor: colors.surface, borderRadius: radius.md, paddingHorizontal: space.lg, paddingVertical: space.sm,
+    flexDirection: 'row', alignItems: 'center', gap: space.md,
+  },
   button: {
-    minHeight: 46, paddingHorizontal: space.xl, borderRadius: radius.pill, flexDirection: 'row',
+    minHeight: 50, paddingHorizontal: space.xl, borderRadius: radius.pill, flexDirection: 'row',
     alignItems: 'center', justifyContent: 'center', gap: space.sm,
   },
+  buttonCompact: { minHeight: touch, paddingHorizontal: space.lg },
   iconButton: { width: touch, height: touch, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
   chip: {
-    minHeight: 40, paddingHorizontal: space.lg, borderRadius: radius.pill, borderWidth: 1, borderColor: 'transparent',
-    backgroundColor: colors.surface2, flexDirection: 'row', alignItems: 'center', gap: space.sm, maxWidth: 280,
+    minHeight: touch, paddingHorizontal: space.lg, borderRadius: radius.pill, borderWidth: 1, borderColor: 'transparent',
+    backgroundColor: colors.surface2, flexDirection: 'row', alignItems: 'center', gap: space.sm, maxWidth: 300,
   },
-  dot: { width: 10, height: 10, borderRadius: 5 },
-  card: { backgroundColor: colors.surface2, borderRadius: radius.lg, padding: space.lg, gap: space.md },
-  sectionHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 24 },
-  sectionTitle: { fontSize: 14, fontWeight: '600', color: colors.textDim },
+  dot: { width: 12, height: 12, borderRadius: 6 },
+  card: { backgroundColor: colors.surface, borderRadius: radius.lg, padding: space.lg, gap: space.lg },
+  sectionHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 28 },
+  sectionTitle: type.heading,
   input: {
-    minHeight: 48, borderRadius: radius.md, borderWidth: 1, borderColor: 'transparent', backgroundColor: colors.surface2,
-    color: colors.text, fontSize: 16, paddingHorizontal: space.lg,
+    minHeight: 52, borderRadius: radius.md, borderWidth: 1, borderColor: 'transparent', backgroundColor: colors.surface2,
+    color: colors.text, fontSize: 17, paddingHorizontal: space.lg,
   },
   toggleRow: { flexDirection: 'row', alignItems: 'center', gap: space.md, minHeight: touch },
-  segmented: { flexDirection: 'row', backgroundColor: colors.surface2, borderRadius: radius.pill, padding: 3, gap: 2 },
+  segmented: { flexDirection: 'row', backgroundColor: colors.surface2, borderRadius: radius.pill, padding: 4, gap: 2 },
   segment: {
-    flex: 1, minHeight: 38, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center',
-    flexDirection: 'row', gap: 5, paddingHorizontal: 6,
+    flex: 1, minHeight: touch, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center',
+    flexDirection: 'row', gap: 6, paddingHorizontal: 6,
   },
-  stepper: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surface2, borderRadius: radius.pill },
+  stepper: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surface2, borderRadius: radius.pill, padding: 3 },
   stepperValue: { flex: 1, textAlign: 'center', paddingVertical: 8, color: colors.text },
   sliderHead: { flexDirection: 'row', alignItems: 'center', gap: space.sm },
-  fader: { height: 48, borderRadius: radius.md, backgroundColor: colors.surface2, overflow: 'hidden', justifyContent: 'center' },
+  fader: { height: 56, borderRadius: radius.md, backgroundColor: colors.surface2, overflow: 'hidden', justifyContent: 'center' },
   faderFill: { position: 'absolute', left: 0, top: 0, bottom: 0, backgroundColor: colors.faderFill },
-  faderEdge: { position: 'absolute', top: 10, bottom: 10, width: 3, marginLeft: -5, borderRadius: 2, backgroundColor: colors.text },
+  faderEdge: { position: 'absolute', top: 14, bottom: 14, width: 3, marginLeft: -7, borderRadius: 2, backgroundColor: colors.text },
   faderText: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.lg, gap: space.md },
-  faderLabel: { flex: 1, color: colors.text, fontSize: 14, fontWeight: '500' },
-  faderValue: { color: colors.text, fontSize: 14, fontWeight: '600', fontVariant: ['tabular-nums'] },
-  colorHit: { height: 40, justifyContent: 'center' },
-  colorTrack: { height: 14, borderRadius: 7, overflow: 'hidden', backgroundColor: colors.surface3 },
+  faderLabel: { flex: 1, color: colors.text, fontSize: 15, fontWeight: '500' },
+  faderValue: { color: colors.text, fontSize: 15, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  colorHit: { height: touch, justifyContent: 'center' },
+  colorTrack: { height: 28, borderRadius: 14, overflow: 'hidden', backgroundColor: colors.surface3 },
   colorThumb: {
-    position: 'absolute', width: 28, height: 28, borderRadius: 14, marginLeft: -14, backgroundColor: '#fff',
-    shadowColor: '#000', shadowOpacity: 0.4, shadowRadius: 4, shadowOffset: { width: 0, height: 1 },
+    position: 'absolute', width: 12, height: 40, borderRadius: 6, marginLeft: -6, backgroundColor: '#fff',
+    shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 5, shadowOffset: { width: 0, height: 1 },
   },
   empty: { alignItems: 'center', gap: space.md, paddingVertical: space.xl, paddingHorizontal: space.lg },
   notice: { flexDirection: 'row', gap: space.sm, backgroundColor: colors.surface2, borderRadius: radius.md, padding: space.md },

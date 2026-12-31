@@ -38,6 +38,9 @@ static const uint32_t DMX_FRAME_GAP_MS = 2;
 static const uint32_t SIGNAL_TIMEOUT_MS = 5000;
 
 static const uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
+// Tant que personne n'utilise la page de configuration, la carte retente le Wi-Fi : un
+// partage de connexion est souvent allumé après elle.
+static const uint32_t WIFI_RETRY_MS = 20000;
 
 // RDM : break >= 176 us. Un appareil commence à répondre en moins de 2,8 ms ; le silence
 // qui suit marque la fin de sa réponse.
@@ -53,11 +56,14 @@ static volatile uint32_t lastPacketMs = 0;
 static volatile bool signalSeen = false;
 
 static WiFiUDP udp;
+static WiFiUDP udp6;  // partage de connexion d'iPhone : le Mac n'y est joignable qu'en IPv6
 static WebServer web(80);
 static Preferences prefs;
 static String wifiSsid, wifiPass;
 static uint16_t universe = 0;
 static bool apMode = false;
+static volatile uint8_t wifiFailure = 0;  // dernière raison d'échec donnée par le Wi-Fi
+static String nearbyNetworks;             // <option> des réseaux vus au démarrage
 static uint32_t packetCount = 0;
 
 // --- RDM ----------------------------------------------------------------------
@@ -182,20 +188,21 @@ static void sendPollReply(IPAddress to) {
   r[174] = 0x80;  // port de sortie DMX
   r[182] = 0x80;  // données en cours de sortie
   r[190] = universe & 0x0f;
-  udp.beginPacket(to, ARTNET_PORT);
-  udp.write(r, sizeof(r));
-  udp.endPacket();
+  WiFiUDP& out = to.type() == IPv6 ? udp6 : udp;
+  out.beginPacket(to, ARTNET_PORT);
+  out.write(r, sizeof(r));
+  out.endPacket();
 }
 
-static void handleArtnet() {
+static void handleArtnet(WiFiUDP& in) {
   static uint8_t buf[600];
   // Tous les paquets en attente sont vidés d'un coup : seul le dernier univers compte.
-  while (int size = udp.parsePacket()) {
-    int n = udp.read(buf, sizeof(buf));
+  while (int size = in.parsePacket()) {
+    int n = in.read(buf, sizeof(buf));
     if (n < 10 || size < 10 || memcmp(buf, "Art-Net\0", 8) != 0) continue;
     uint16_t op = buf[8] | (buf[9] << 8);
     if (op == OP_POLL) {
-      sendPollReply(udp.remoteIP());
+      sendPollReply(in.remoteIP());
     } else if (op == OP_DMX && n >= 18) {
       uint16_t portAddress = buf[14] | (buf[15] << 8);
       uint16_t length = (buf[16] << 8) | buf[17];
@@ -222,6 +229,22 @@ static String htmlEscape(const String& in) {
   return out;
 }
 
+static const char* wifiFailureText() {
+  switch (wifiFailure) {
+    case 0: return "connexion en cours";
+    case WIFI_REASON_NO_AP_FOUND:
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: return "réseau introuvable";
+    case WIFI_REASON_AUTH_EXPIRE:
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_MIC_FAILURE:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT: return "mot de passe refusé";
+    default: return "connexion refusée";
+  }
+}
+
 static void handleRoot() {
   bool live = signalSeen && millis() - lastPacketMs < SIGNAL_TIMEOUT_MS;
   IPAddress ip = apMode ? WiFi.softAPIP() : WiFi.localIP();
@@ -236,10 +259,12 @@ static void handleRoot() {
   page += apMode ? "Point d'accès" : ("Connectée à " + htmlEscape(wifiSsid));
   page += " - IP " + ip.toString() + "<br>Signal Art-Net : ";
   page += live ? "reçu" : "aucun";
+  if (apMode && !wifiSsid.isEmpty()) page += "<br><b>" + htmlEscape(wifiSsid) + " : " + wifiFailureText() + "</b>";
   page += " - " + String(packetCount) + F(" paquets</small></p><form method=post action=/save>"
-                                          "<label>Réseau Wi-Fi<input name=ssid maxlength=32 value=\"");
+                                          "<label>Réseau Wi-Fi<input name=ssid list=nets autocapitalize=none autocorrect=off maxlength=32 value=\"");
   page += htmlEscape(wifiSsid);
-  page += F("\"></label><label>Mot de passe<input name=pass type=password maxlength=63></label>"
+  page += "\"></label><datalist id=nets>" + nearbyNetworks + "</datalist>";
+  page += F("<label>Mot de passe<input name=pass autocapitalize=none autocorrect=off maxlength=63></label>"
             "<label>Univers Art-Net<input name=universe type=number min=0 max=32767 value=\"");
   page += String(universe);
   page += F("\"></label><button>Enregistrer et redémarrer</button></form>");
@@ -340,9 +365,20 @@ static void clearConfigIfBootHeld() {
   }
 }
 
+static void scanNetworks() {
+  WiFi.mode(WIFI_STA);
+  const int found = WiFi.scanNetworks();
+  for (int i = 0; i < found; i++) {
+    Serial.printf("Reseau %s, canal %d, %d dBm, securite %d\n", WiFi.SSID(i).c_str(), WiFi.channel(i), WiFi.RSSI(i), WiFi.encryptionType(i));
+    if (!WiFi.SSID(i).isEmpty()) nearbyNetworks += "<option value=\"" + htmlEscape(WiFi.SSID(i)) + "\">";
+  }
+  WiFi.scanDelete();
+}
+
 static bool connectWifi() {
   if (wifiSsid.isEmpty()) return false;
   WiFi.mode(WIFI_STA);
+  WiFi.enableIPv6();
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED) {
@@ -350,6 +386,33 @@ static bool connectWifi() {
     delay(100);
   }
   return true;
+}
+
+static void onConnected() {
+  apMode = false;
+  WiFi.setSleep(false);
+  udp6.begin(IPAddress(IPv6), ARTNET_PORT);
+  Serial.printf("Wi-Fi connecte, IP %s\n", WiFi.localIP().toString().c_str());
+}
+
+static void keepWifi() {
+  static uint32_t lastTry = 0;
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  if (apMode && connected) {
+    WiFi.softAPdisconnect(true);
+    onConnected();
+    return;
+  }
+  if (connected || wifiSsid.isEmpty()) return;
+  // Chercher un réseau coupe le point d'accès : jamais pendant que quelqu'un s'en sert.
+  if (apMode && WiFi.softAPgetStationNum() > 0) return;
+  if (millis() - lastTry < (apMode ? WIFI_RETRY_MS : 5000)) return;
+  lastTry = millis();
+  if (apMode) {
+    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  } else {
+    WiFi.reconnect();
+  }
 }
 
 void setup() {
@@ -365,16 +428,24 @@ void setup() {
   // Démarrée tout de suite : les appareils reçoivent du noir plutôt que rien.
   xTaskCreatePinnedToCore(dmxTask, "dmx", 8192, nullptr, configMAX_PRIORITIES - 2, nullptr, 1);
 
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    const uint8_t reason = info.wifi_sta_disconnected.reason;
+    if (reason == WIFI_REASON_ASSOC_LEAVE || reason == WIFI_REASON_STA_LEAVING) return;  // la carte a raccroché elle-même
+    wifiFailure = reason;
+    Serial.printf("Wi-Fi : echec, raison %d\n", reason);
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  scanNetworks();
   if (connectWifi()) {
-    Serial.printf("Wi-Fi connecte, IP %s\n", WiFi.localIP().toString().c_str());
+    onConnected();
   } else {
     apMode = true;
-    WiFi.mode(WIFI_AP);
+    WiFi.disconnect();
+    WiFi.mode(WIFI_AP_STA);
     WiFi.softAP("Lumieres-DMX");
+    // L'économie d'énergie du Wi-Fi retarde les paquets de plusieurs centaines de ms.
+    WiFi.setSleep(false);
     Serial.printf("Point d'acces Lumieres-DMX, IP %s\n", WiFi.softAPIP().toString().c_str());
   }
-  // L'économie d'énergie du Wi-Fi retarde les paquets de plusieurs centaines de ms.
-  WiFi.setSleep(false);
 
   udp.begin(ARTNET_PORT);
   web.on("/", HTTP_GET, handleRoot);
@@ -385,14 +456,9 @@ void setup() {
 }
 
 void loop() {
-  handleArtnet();
+  handleArtnet(udp);
+  if (!apMode) handleArtnet(udp6);
   web.handleClient();
-  if (!apMode && WiFi.status() != WL_CONNECTED) {
-    static uint32_t lastRetry = 0;
-    if (millis() - lastRetry > 5000) {
-      lastRetry = millis();
-      WiFi.reconnect();
-    }
-  }
+  keepWifi();
   delay(1);
 }

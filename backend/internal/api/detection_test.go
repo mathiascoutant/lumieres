@@ -11,6 +11,7 @@ import (
 	"lumieres/backend/internal/catalog"
 	"lumieres/backend/internal/engine"
 	"lumieres/backend/internal/model"
+	"lumieres/backend/internal/spotify"
 	"lumieres/backend/internal/store"
 )
 
@@ -26,7 +27,7 @@ func newDetectionServer(t *testing.T, gateway string) (*Server, *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(st, engine.New(), an, catalog.New(dir, ""), gateway), st
+	return New(st, engine.New(), an, catalog.New(dir, ""), gateway, filepath.Join(dir, "sounds"), filepath.Join(dir, "tracks"), spotify.New(filepath.Join(dir, "spotify.json"), "")), st
 }
 
 func TestDetectionIdentifiesFixtures(t *testing.T) {

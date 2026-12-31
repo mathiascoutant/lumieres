@@ -12,7 +12,7 @@ export const lightUniforms = {
   uAmbient: { value: new THREE.Vector3(0.05, 0.05, 0.06) },
 };
 
-export const Pattern = { plain: 0, wood: 1, curtain: 2, wall: 3, deck: 4 } as const;
+export const Pattern = { plain: 0, wood: 1, curtain: 2, plinth: 3, deck: 4, tiles: 5, ceiling: 6 } as const;
 
 const surfaceVertex = /* glsl */ `
   varying vec3 vP;
@@ -50,24 +50,32 @@ const surfaceFragment = /* glsl */ `
 
   vec3 albedo() {
     if (uPattern == 1) {
-      float row = floor(vP.z / 0.22);
-      float board = floor((vP.x + hash(row) * 3.0) / 1.4);
-      float tone = 0.82 + 0.3 * hash(row * 7.0 + board);
-      float seam = smoothstep(0.0, 0.012, abs(fract(vP.z / 0.22) - 0.5) - 0.47);
+      float row = floor(vP.x / 0.14); // the boards run toward the stage
+      float board = floor((vP.z + hash(row) * 3.0) / 1.4);
+      float tone = 0.78 + 0.36 * hash(row * 7.0 + board);
+      float seam = smoothstep(0.0, 0.02, abs(fract(vP.x / 0.14) - 0.5) - 0.46);
       return uAlbedo * tone * (1.0 - 0.45 * seam);
     }
     if (uPattern == 2) {
-      float folds = 0.62 + 0.38 * sin(vP.x * 9.0 + sin(vP.x * 2.3) * 1.6) + 0.0 * vP.z;
+      float along = vP.x + vP.z; // the curtains hang along the walls or across the hall
+      float folds = 0.68 + 0.32 * sin(along * 19.0 + sin(along * 2.3) * 1.6);
       return uAlbedo * folds;
     }
     if (uPattern == 3) {
-      float wainscot = 1.0 - 0.32 * step(vP.y, 1.1);
-      return uAlbedo * wainscot;
+      return mix(vec3(0.05, 0.02, 0.02), uAlbedo, step(0.12, vP.y)); // dark tiles at the foot of the wall
     }
     if (uPattern == 4) {
       float plate = smoothstep(0.0, 0.015, abs(fract(vP.x / 1.0) - 0.5) - 0.48)
                   + smoothstep(0.0, 0.015, abs(fract(vP.z / 2.0) - 0.5) - 0.49);
       return uAlbedo * (1.0 - 0.3 * min(plate, 1.0));
+    }
+    if (uPattern == 5) {
+      vec2 cell = abs(fract(vP.xz / 0.33) - 0.5);
+      return uAlbedo * (1.0 - 0.3 * smoothstep(0.47, 0.49, max(cell.x, cell.y)));
+    }
+    if (uPattern == 6) {
+      vec2 cell = abs(fract(vP.xz / vec2(0.6, 0.6)) - 0.5);
+      return mix(uAlbedo, vec3(0.75), smoothstep(0.475, 0.485, max(cell.x, cell.y)));
     }
     return uAlbedo;
   }
@@ -120,10 +128,22 @@ export function beamMaterial() {
     vertexShader: /* glsl */ `
       varying float vT;
       varying float vEdge;
+      varying vec3 vTint;
       void main() {
         vT = -position.y;
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        vEdge = abs(dot(normalize(normalMatrix * normal), normalize(-mv.xyz)));
+        vec4 p = vec4(position, 1.0);
+        vec3 n = normal;
+        #ifdef USE_INSTANCING
+          mat3 m = mat3(instanceMatrix);
+          p = instanceMatrix * p;
+          n = m * (n / vec3(dot(m[0], m[0]), dot(m[1], m[1]), dot(m[2], m[2])));
+        #endif
+        vTint = vec3(1.0);
+        #ifdef USE_INSTANCING_COLOR
+          vTint = instanceColor;
+        #endif
+        vec4 mv = modelViewMatrix * p;
+        vEdge = abs(dot(normalize(normalMatrix * n), normalize(-mv.xyz)));
         gl_Position = projectionMatrix * mv;
       }
     `,
@@ -133,9 +153,10 @@ export function beamMaterial() {
       uniform float uStrength;
       varying float vT;
       varying float vEdge;
+      varying vec3 vTint;
       void main() {
         float a = uStrength * pow(1.0 - clamp(vT, 0.0, 1.0), 1.7) * smoothstep(0.0, 0.8, vEdge);
-        gl_FragColor = vec4(uColor, a);
+        gl_FragColor = vec4(uColor * vTint, a);
       }
     `,
   });
@@ -151,10 +172,15 @@ export function glowMaterial(side: THREE.Side = THREE.FrontSide) {
     uniforms: { uColor: { value: new THREE.Vector3() }, uStrength: { value: 0 } },
     vertexShader: /* glsl */ `
       varying float vT;
+      varying vec3 vTint;
       void main() {
         vec4 p = vec4(position, 1.0);
         #ifdef USE_INSTANCING
           p = instanceMatrix * p;
+        #endif
+        vTint = vec3(1.0);
+        #ifdef USE_INSTANCING_COLOR
+          vTint = instanceColor;
         #endif
         vT = position.y;
         gl_Position = projectionMatrix * modelViewMatrix * p;
@@ -165,8 +191,9 @@ export function glowMaterial(side: THREE.Side = THREE.FrontSide) {
       uniform vec3 uColor;
       uniform float uStrength;
       varying float vT;
+      varying vec3 vTint;
       void main() {
-        gl_FragColor = vec4(uColor, uStrength * (1.0 - 0.75 * clamp(vT, 0.0, 1.0)));
+        gl_FragColor = vec4(uColor * vTint, uStrength * (1.0 - 0.75 * clamp(vT, 0.0, 1.0)));
       }
     `,
   });

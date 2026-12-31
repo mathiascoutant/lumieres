@@ -1,0 +1,17 @@
+# Seule l'app sert au build : ni le serveur, ni ses secrets, ni tes sons.
+# Ce fichier remplace tous les .gitignore pendant un build EAS.
+/backend/
+/firmware/
+/graphify-out/
+node_modules/
+.expo/
+dist/
+/app/ios
+/app/android
+.env*
+*.p8
+*.p12
+*.pem
+*.key
+*.mobileprovision
+.DS_Store

@@ -27,6 +27,7 @@ const (
 	collScenes   = "scenes"
 	collProfiles = "profiles"
 	collBarcodes = "barcodes"
+	collSounds   = "sounds"
 	collConfig   = "config"
 	idStage      = "stage"
 	idSettings   = "settings"
@@ -40,6 +41,7 @@ type data struct {
 	Scenes   map[string]model.Scene       `json:"scenes"`
 	Profiles map[string]model.Profile     `json:"profiles"`
 	Barcodes map[string]model.BarcodeLink `json:"barcodes"`
+	Sounds   map[string]model.Sound       `json:"sounds"`
 	Stage    model.Stage                  `json:"stage"`
 	Settings model.Settings               `json:"settings"`
 	Dirty    map[string]bool              `json:"dirty"` // "collection/id" not yet in MongoDB
@@ -64,7 +66,8 @@ func Open(uri, dbName, cachePath string) *Store {
 		d: data{
 			Fixtures: map[string]model.Fixture{}, Scenes: map[string]model.Scene{},
 			Profiles: map[string]model.Profile{}, Barcodes: map[string]model.BarcodeLink{},
-			Stage: model.DefaultStage(), Dirty: map[string]bool{},
+			Sounds: map[string]model.Sound{},
+			Stage:  model.DefaultStage(), Dirty: map[string]bool{},
 		},
 	}
 	s.readCache()
@@ -223,6 +226,10 @@ func (s *Store) docLocked(coll, id string) any {
 		if d, ok := s.d.Barcodes[id]; ok {
 			return d
 		}
+	case collSounds:
+		if d, ok := s.d.Sounds[id]; ok {
+			return d
+		}
 	case collConfig:
 		if id == idStage {
 			return configDoc[model.Stage]{ID: id, Value: s.d.Stage}
@@ -285,6 +292,10 @@ func (s *Store) load() error {
 	if err != nil {
 		return err
 	}
+	sounds, err := readAll(ctx, db, collSounds, func(d model.Sound) string { return d.ID })
+	if err != nil {
+		return err
+	}
 	if err := readConfig(ctx, db, idStage, &stage); err != nil {
 		return err
 	}
@@ -298,7 +309,7 @@ func (s *Store) load() error {
 		return nil // edited meanwhile: the next pass flushes, then reads again
 	}
 	s.d.Fixtures, s.d.Scenes, s.d.Profiles, s.d.Barcodes = fixtures, scenes, profiles, barcodes
-	s.d.Stage, s.d.Settings = stage, settings
+	s.d.Sounds, s.d.Stage, s.d.Settings = sounds, stage, settings
 	s.loaded = true
 	s.writeCacheLocked()
 	return nil
@@ -325,6 +336,9 @@ func (s *Store) readCache() {
 	}
 	if d.Barcodes != nil {
 		s.d.Barcodes = d.Barcodes
+	}
+	if d.Sounds != nil {
+		s.d.Sounds = d.Sounds
 	}
 	if d.Stage.RoomWidth > 0 {
 		s.d.Stage = d.Stage
@@ -496,6 +510,43 @@ func (s *Store) DeleteBarcode(code string) error {
 	}
 	delete(s.d.Barcodes, code)
 	s.changedLocked(collBarcodes, code)
+	return nil
+}
+
+// Sounds returns the sound board in the order it was built.
+func (s *Store) Sounds() []model.Sound {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return sorted(s.d.Sounds, func(a, b model.Sound) bool {
+		if a.CreatedAt != b.CreatedAt {
+			return a.CreatedAt < b.CreatedAt
+		}
+		return a.ID < b.ID
+	})
+}
+
+func (s *Store) Sound(id string) (model.Sound, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snd, ok := s.d.Sounds[id]
+	return snd, ok
+}
+
+func (s *Store) SaveSound(snd model.Sound) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.d.Sounds[snd.ID] = snd
+	s.changedLocked(collSounds, snd.ID)
+}
+
+func (s *Store) DeleteSound(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.d.Sounds[id]; !ok {
+		return ErrNotFound
+	}
+	delete(s.d.Sounds, id)
+	s.changedLocked(collSounds, id)
 	return nil
 }
 

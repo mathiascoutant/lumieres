@@ -6,6 +6,7 @@ import (
 	"context"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -37,7 +38,8 @@ type node struct {
 }
 
 type Sender struct {
-	conn *net.UDPConn
+	conn  *net.UDPConn
+	conn6 *net.UDPConn // nil without IPv6; the only way through on an iPhone sharing its connection
 
 	mu       sync.Mutex
 	target   string // forced IP, empty for auto
@@ -56,7 +58,11 @@ func New() (*Sender, error) {
 			return nil, err
 		}
 	}
-	return &Sender{conn: conn, nodes: map[string]node{}}, nil
+	conn6, err := net.ListenUDP("udp6", &net.UDPAddr{Port: Port})
+	if err != nil {
+		conn6, _ = net.ListenUDP("udp6", &net.UDPAddr{})
+	}
+	return &Sender{conn: conn, conn6: conn6, nodes: map[string]node{}}, nil
 }
 
 // Configure sets the forced target IP (empty for auto) and the universe.
@@ -69,7 +75,10 @@ func (s *Sender) Configure(target string, universe int) {
 
 // Run polls for nodes and listens for their replies until the context ends.
 func (s *Sender) Run(ctx context.Context) {
-	go s.listen(ctx)
+	go s.listen(ctx, s.conn)
+	if s.conn6 != nil {
+		go s.listen(ctx, s.conn6)
+	}
 	ticker := time.NewTicker(pollEvery)
 	defer ticker.Stop()
 	s.poll()
@@ -95,11 +104,26 @@ func (s *Sender) Send(frame *[512]byte) {
 	s.mu.Unlock()
 
 	if target != "" {
-		_, _ = s.conn.WriteToUDP(packet, &net.UDPAddr{IP: net.ParseIP(target), Port: Port})
+		s.write(packet, target)
 		return
 	}
 	for _, addr := range broadcastAddrs() {
 		_, _ = s.conn.WriteToUDP(packet, &net.UDPAddr{IP: addr, Port: Port})
+	}
+}
+
+// write sends to an IPv4 address, or to an IPv6 one with its zone ("fe80::1%en0").
+func (s *Sender) write(packet []byte, target string) {
+	addr, err := netip.ParseAddr(target)
+	if err != nil {
+		return
+	}
+	conn := s.conn
+	if addr.Is6() {
+		conn = s.conn6
+	}
+	if conn != nil {
+		_, _ = conn.WriteToUDPAddrPort(packet, netip.AddrPortFrom(addr, Port))
 	}
 }
 
@@ -130,7 +154,12 @@ func (s *Sender) bestNodeLocked() (node, bool) {
 	var best node
 	found := false
 	for _, n := range s.nodes {
-		if time.Since(n.lastSeen) < nodeTimeout && (!found || n.lastSeen.After(best.lastSeen)) {
+		if time.Since(n.lastSeen) >= nodeTimeout {
+			continue
+		}
+		// The gateway may answer over both: keep to IPv4 rather than hop between them.
+		v6, best6 := strings.Contains(n.ip, ":"), strings.Contains(best.ip, ":")
+		if !found || best6 && !v6 || v6 == best6 && n.lastSeen.After(best.lastSeen) {
 			best, found = n, true
 		}
 	}
@@ -142,13 +171,20 @@ func (s *Sender) poll() {
 	for _, addr := range broadcastAddrs() {
 		_, _ = s.conn.WriteToUDP(packet, &net.UDPAddr{IP: addr, Port: Port})
 	}
+	ifaces, _ := net.Interfaces()
+	for _, iface := range ifaces {
+		// IPv6 has no broadcast: ff02::1 is every device on the link.
+		if iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagBroadcast != 0 && iface.Flags&net.FlagMulticast != 0 {
+			s.write(packet, "ff02::1%"+iface.Name)
+		}
+	}
 }
 
-func (s *Sender) listen(ctx context.Context) {
+func (s *Sender) listen(ctx context.Context, conn *net.UDPConn) {
 	buf := make([]byte, 1024)
 	for ctx.Err() == nil {
-		_ = s.conn.SetReadDeadline(time.Now().Add(time.Second))
-		n, from, err := s.conn.ReadFromUDP(buf)
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, from, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			continue
 		}
@@ -157,7 +193,8 @@ func (s *Sender) listen(ctx context.Context) {
 			continue
 		}
 		s.mu.Lock()
-		s.nodes[from.IP.String()] = node{ip: from.IP.String(), name: name, lastSeen: time.Now()}
+		ip := from.Addr().Unmap().String()
+		s.nodes[ip] = node{ip: ip, name: name, lastSeen: time.Now()}
 		s.mu.Unlock()
 	}
 }

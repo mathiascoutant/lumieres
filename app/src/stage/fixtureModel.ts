@@ -51,6 +51,11 @@ export function buildModel(category: Fixture['category']): ModelParts {
   }
 }
 
+export type Rgb = [number, number, number];
+
+/** How a laser colours its figure: all of it changing, in parts, flowing along it, or drawing it. */
+export type Paint = 'change' | 'mixed' | 'flow' | 'draw';
+
 export interface FixtureOutput {
   /** Light colour multiplied by intensity, linear. */
   r: number;
@@ -64,21 +69,111 @@ export interface FixtureOutput {
   pattern: number;
   speed: number;
   hasMotion: boolean;
+  /** Colours lit at the same time, for lasers and derbies. */
+  palette: Rgb[];
+  paint: Paint;
+  /** How fast a laser goes through its colours, in turns per second. */
+  colorRate: number;
+  /** Level of the coloured beams of a derby, apart from its white strobe. */
+  level: number;
+  /** White strobe LEDs of a derby. */
+  flash: number;
+  /** Rotation of the beams, in turns per second. */
+  turn: number;
+  /** Raw DMX values of a laser, by channel key. */
+  values: Record<string, number>;
 }
 
-type ChannelIndex = Partial<Record<Channel['type'], number>>;
+export const emptyOutput = (): FixtureOutput => ({
+  r: 0, g: 0, b: 0, intensity: 0, pan: 0, tilt: 0, fog: 0, pattern: 0, speed: 0, hasMotion: false,
+  palette: [], paint: 'change', colorRate: 0, level: 0, flash: 0, turn: 0, values: {},
+});
+
+type ChannelIndex = Partial<Record<Channel['type'] | 'colorSpeed', number>>;
 
 export function indexChannels(f: Fixture): ChannelIndex {
   const out: ChannelIndex = {};
   f.channels.forEach((c, i) => {
     if (out[c.type] === undefined) out[c.type] = i;
+    if (c.key === 'color_speed') out.colorSpeed = i;
   });
   return out;
 }
 
-const LASER_COLORS: [number, number, number][] = [
-  [0.1, 1, 0.2], [1, 0.05, 0.05], [1, 0.8, 0.05], [0.1, 0.3, 1], [0.1, 1, 1], [1, 0.1, 0.9], [1, 1, 1],
-];
+const RED: Rgb = [1, 0.05, 0.05];
+const GREEN: Rgb = [0.1, 1, 0.2];
+const BLUE: Rgb = [0.1, 0.3, 1];
+const WHITE: Rgb = [1, 1, 1];
+const LASER_COLORS: Rgb[] = [RED, GREEN, BLUE, [1, 0.8, 0.05], [0.1, 1, 1], [1, 0.1, 0.9], WHITE];
+
+/** The LEDs of a derby, each with its own beams: only those lit are seen. */
+export const DERBY_LEDS: Rgb[] = [RED, GREEN, BLUE, WHITE];
+const LED_NAMES: Record<string, Rgb> = {
+  red: RED, green: GREEN, blue: BLUE, white: WHITE, rouge: RED, vert: GREEN, bleu: BLUE, blanc: WHITE,
+};
+
+const ledsByLabel = new Map<string, Rgb[] | null>();
+
+/** The LEDs a range such as « Red Green » lights, null when its label is not made of LED names. */
+function ledsOf(label: string): Rgb[] | null {
+  let leds = ledsByLabel.get(label);
+  if (leds === undefined) {
+    const found = label.toLowerCase().split(/[^a-zà-ÿ]+/).filter(Boolean).map((w) => LED_NAMES[w]);
+    leds = found.length && found.every(Boolean) ? found : null;
+    ledsByLabel.set(label, leds);
+  }
+  return leds;
+}
+
+const rangeOf = (c: Channel | undefined, v: number) => c?.ranges?.find((r) => v >= r.from && v <= r.to);
+const within = (r: { from: number; to: number }, v: number) => (v - r.from) / Math.max(1, r.to - r.from);
+
+/** A fixture throwing separate beams per LED, chosen from a list (Cameo Superfly…). */
+export function isDerby(f: Fixture): boolean {
+  if (f.category === 'laser' || f.category === 'moving') return false;
+  const color = f.channels.find((c) => c.type === 'color');
+  return !!color?.ranges?.some((r) => (ledsOf(r.label)?.length ?? 0) > 1);
+}
+
+/** Position below 128, then a rotation from slow to fast. */
+const rotation = (v: number, fastest: number) => (v < 128 ? 0 : 0.03 + ((v - 128) / 127) * fastest);
+
+function readDerby(f: Fixture, idx: ChannelIndex, raw: (i: number | undefined) => number, time: number, out: FixtureOutput) {
+  const range = rangeOf(f.channels[idx.color!], raw(idx.color));
+  const leds = range ? ledsOf(range.label) : null;
+  if (leds) out.palette = leds;
+  else if (range && /auto/i.test(range.label)) {
+    const step = Math.floor(time * (1 + 7 * within(range, raw(idx.color))));
+    out.palette = /all/i.test(range.label) ? DERBY_LEDS : [DERBY_LEDS[step % DERBY_LEDS.length]];
+  } else out.palette = [];
+
+  const program = idx.mode !== undefined ? rangeOf(f.channels[idx.mode], raw(idx.mode)) : undefined;
+  if (program && /^on$/i.test(program.label)) out.flash = 1;
+  else if (program && /program/i.test(program.label)) out.flash = (time * (3 + 11 * within(program, raw(idx.mode)))) % 1 < 0.3 ? 1 : 0;
+  else out.flash = 0;
+  out.turn = rotation(raw(idx.speed), 0.45);
+}
+
+function readLaser(f: Fixture, idx: ChannelIndex, raw: (i: number | undefined) => number, out: FixtureOutput) {
+  const v = raw(idx.color);
+  const range = idx.color !== undefined ? rangeOf(f.channels[idx.color], v) : undefined;
+  const label = range?.label.toLowerCase() ?? '';
+  out.palette = LASER_COLORS;
+  out.paint = 'change';
+  if (/rouge.*vert.*bleu|red.*green.*blue|rgb/.test(label)) out.palette = DERBY_RGB;
+  else if (/écoul|eau|flow|water/.test(label)) out.paint = 'flow';
+  else if (/mélang|mix/.test(label)) out.paint = 'mixed';
+  else if (/graduel|gradual/.test(label)) out.paint = 'draw';
+  else if (!/^7|seven/.test(label)) {
+    out.palette = [LASER_COLORS[Math.min(LASER_COLORS.length - 1, Math.floor((range ? within(range, v) : v / 256) * LASER_COLORS.length))]];
+  }
+
+  const s = raw(idx.colorSpeed);
+  out.colorRate = s < 4 ? 0 : s < 128 ? 0.05 + (s / 127) * 0.9 : -0.05 - ((s - 128) / 127) * 0.9;
+  f.channels.forEach((c, i) => { out.values[c.key] = raw(i); });
+}
+
+const DERBY_RGB: Rgb[] = [RED, GREEN, BLUE];
 
 function shutter(c: Channel | undefined, v: number, time: number): number {
   if (!c) return 1;
@@ -127,9 +222,17 @@ export function readOutput(f: Fixture, idx: ChannelIndex, frame: Uint8Array, tim
     const on = hasDimmer ? level > 0 : raw(idx.mode) > 0 || raw(idx.pattern) > 0 || r + g + b > 0;
     level = on ? Math.max(level, hasDimmer ? level : 1) : 0;
     if (r + g + b === 0) {
-      const macro = idx.color !== undefined ? Math.floor(raw(idx.color) / 37) % LASER_COLORS.length : 0;
-      [r, g, b] = LASER_COLORS[macro];
+      readLaser(f, idx, raw, out);
+      // Where a single colour is shown (swatches, halo), the colours take turns.
+      [r, g, b] = out.palette[Math.floor(time * 1.5) % out.palette.length];
+    } else {
+      out.palette = [[r, g, b]];
     }
+  } else if (isDerby(f)) {
+    readDerby(f, idx, raw, time, out);
+    r = Math.max(0, ...out.palette.map((c) => c[0]));
+    g = Math.max(0, ...out.palette.map((c) => c[1]));
+    b = Math.max(0, ...out.palette.map((c) => c[2]));
   } else if (!hasColor) {
     // A dimmer-only or colour-wheel fixture: warm white, or a strobe tube's cold white.
     const warm = f.category === 'strobe' ? [1, 1, 1] : [1, 0.86, 0.68];
@@ -139,9 +242,16 @@ export function readOutput(f: Fixture, idx: ChannelIndex, frame: Uint8Array, tim
 
   const stepChannel = idx.strobe !== undefined ? f.channels[idx.strobe] : undefined;
   level *= shutter(stepChannel, raw(idx.strobe), time);
+  out.level = level;
+  out.flash *= hasDimmer ? value('dimmer') : 1;
   out.r = r * level;
   out.g = g * level;
   out.b = b * level;
+  if (out.flash > 0) {
+    out.r = Math.max(out.r, out.flash);
+    out.g = Math.max(out.g, out.flash);
+    out.b = Math.max(out.b, out.flash);
+  }
   out.intensity = Math.max(out.r, out.g, out.b);
   return out;
 }

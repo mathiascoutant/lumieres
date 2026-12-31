@@ -2,30 +2,45 @@ import { ExpoWebGLRenderingContext } from 'expo-gl';
 import * as THREE from 'three';
 
 import { Fixture, Placement, Stage } from '../types';
-import { buildModel, FixtureOutput, indexChannels, readOutput } from './fixtureModel';
-import { aimDirection, defaultAim, fixturePosition, trussBars } from './geometry';
+import { buildModel, DERBY_LEDS, emptyOutput, FixtureOutput, indexChannels, isDerby, readOutput } from './fixtureModel';
+import { aimDirection, defaultAim, fixturePosition, hallEdges, trussBars } from './geometry';
+import { LaserSheet } from './laser';
 import { beamMaterial, glowMaterial, lightUniforms, MAX_LIGHTS, smokeMaterial, surfaceMaterial } from './materials';
 import { buildRoom } from './room';
 
 export type ViewPreset = 'front' | 'top' | 'left' | 'right';
 
 const PRESETS: Record<ViewPreset, { az: number; el: number }> = {
-  front: { az: 0, el: 9 },
+  front: { az: 0, el: -3 },
   top: { az: 0, el: 62 },
-  left: { az: -58, el: 20 },
-  right: { az: 58, el: 20 },
+  left: { az: -40, el: -3 },
+  right: { az: 40, el: -3 },
 };
+/** Eyes of someone standing on the dance floor: the views never go lower. */
+const EYE_HEIGHT = 1.65;
 
 const BEAM_LENGTH = 16;
 const SMOKE_PARTICLES = 140;
-const LASER_RAYS = 14;
+/**
+ * A derby, after the maker's data and photos of the Superfly XS: 48 lenses in 8 columns of
+ * 6 around the front, and one LED per colour behind them. Each lens shows one thin beam per
+ * lit LED, ending in a small spot.
+ */
+const DERBY_COLUMNS = 8;
+const DERBY_ROWS = [-35, -21, -7, 7, 21, 35].map(THREE.MathUtils.degToRad);
+const DERBY_FAN = THREE.MathUtils.degToRad(155);
+/** The LEDs turn behind the lenses, red facing green: their spots alternate, and draw small circles. */
+const DERBY_CIRCLE = { az: THREE.MathUtils.degToRad(5.5), el: THREE.MathUtils.degToRad(3.5) };
+const DERBY_LED_TURN = [0, 0.5, 0.25, 0.75];
+const DERBY_BEAMS = DERBY_COLUMNS * DERBY_ROWS.length * DERBY_LEDS.length;
+const DERBY_BEAM_HALF = THREE.MathUtils.degToRad(0.6);
+const DERBY_FLASH_ANGLE = 80;
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const DOWN = new THREE.Vector3(0, -1, 0);
 /** Dragging within this many points of a bar snaps the fixture onto it. */
 const SNAP_DISTANCE = 44;
 
 const beamGeometry = new THREE.ConeGeometry(1, 1, 28, 1, true).translate(0, -0.5, 0);
-const rayGeometry = new THREE.CylinderGeometry(0.03, 0.005, 1, 4, 1, true).translate(0, 0.5, 0);
 const ringGeometry = new THREE.RingGeometry(0.3, 0.335, 40);
 
 interface FixtureNode {
@@ -40,6 +55,12 @@ interface FixtureNode {
   lensOffset: number;
   rays: THREE.InstancedMesh | null;
   rayMaterial: THREE.ShaderMaterial | null;
+  derby: boolean;
+  /** Spots where the beams of a derby land. */
+  dots: THREE.InstancedMesh | null;
+  /** Turns done by the beams, and by the colours along them. */
+  spin: number;
+  sheet: LaserSheet | null;
   output: FixtureOutput;
   emitAcc: number;
   key: string;
@@ -62,6 +83,7 @@ export class StageRenderer {
   private el = PRESETS.front.el;
   private zoom = 1;
   private target = new THREE.Vector3(0, 2.4, 3);
+  private facing = new THREE.Vector3();
   private insets = { top: 0, left: 0, right: 0, bottom: 0 };
   private haze = 0;
   private smoke: {
@@ -137,7 +159,7 @@ export class StageRenderer {
       }
       this.room = buildRoom(stage);
       this.scene.add(this.room);
-      this.target.set(0, stage.stageHeight + 1.7, stage.stageDepth * 0.6);
+      this.target.set(0, stage.stageHeight + 1.2, stage.stageDepth * 0.6);
       this.updateCamera();
     }
     this.nodes.forEach((n) => this.placeNode(n));
@@ -147,7 +169,7 @@ export class StageRenderer {
     const seen = new Set<string>();
     for (const f of fixtures) {
       seen.add(f.id);
-      const key = `${f.category}|${f.channels.map((c) => c.type).join(',')}|${f.beamAngle}`;
+      const key = `${f.category}|${f.channels.map((c) => c.type).join(',')}|${f.beamAngle}|${isDerby(f)}`;
       let node = this.nodes.get(f.id);
       if (node && node.key !== key) {
         this.removeNode(node);
@@ -175,6 +197,16 @@ export class StageRenderer {
 
   private removeNode(n: FixtureNode) {
     this.scene.remove(n.group);
+    if (n.rays) this.scene.remove(n.rays);
+    if (n.sheet) {
+      this.scene.remove(n.sheet.mesh);
+      n.sheet.dispose();
+    }
+    if (n.dots) {
+      this.scene.remove(n.dots);
+      n.dots.geometry.dispose();
+      (n.dots.material as THREE.Material).dispose();
+    }
     n.lensMaterial.dispose();
     n.beamMaterial?.dispose();
     n.rayMaterial?.dispose();
@@ -183,6 +215,7 @@ export class StageRenderer {
 
   private createNode(f: Fixture, key: string): FixtureNode {
     const parts = buildModel(f.category);
+    const derby = isDerby(f);
     const group = new THREE.Group();
     const base = parts.base ? new THREE.Mesh(parts.base, this.bodyMaterial) : null;
     if (base) group.add(base);
@@ -198,7 +231,7 @@ export class StageRenderer {
       beamMat = beamMaterial();
       beam = new THREE.Mesh(beamGeometry, beamMat);
       beam.frustumCulled = false;
-      const radius = Math.tan(THREE.MathUtils.degToRad(f.beamAngle / 2)) * BEAM_LENGTH;
+      const radius = Math.tan(THREE.MathUtils.degToRad((derby ? DERBY_FLASH_ANGLE : f.beamAngle) / 2)) * BEAM_LENGTH;
       beam.scale.set(radius, BEAM_LENGTH, radius);
       beam.position.y = -parts.lensOffset;
       beam.visible = false;
@@ -206,22 +239,31 @@ export class StageRenderer {
       head.add(beam);
     }
 
+    let dots: THREE.InstancedMesh | null = null;
     let rays: THREE.InstancedMesh | null = null;
     let rayMat: THREE.ShaderMaterial | null = null;
-    if (f.category === 'laser') {
-      rayMat = glowMaterial(THREE.DoubleSide);
-      rays = new THREE.InstancedMesh(rayGeometry, rayMat, LASER_RAYS);
-      rays.frustumCulled = false;
-      rays.visible = false;
-      rays.renderOrder = 3;
-      this.scene.add(rays);
+    const sheet = f.category === 'laser' ? new LaserSheet() : null;
+    if (sheet) this.scene.add(sheet.mesh);
+    if (derby) {
+      rayMat = beamMaterial();
+      rayMat.uniforms.uColor.value.set(1, 1, 1);
+      rays = new THREE.InstancedMesh(beamGeometry, rayMat, DERBY_BEAMS);
+      dots = new THREE.InstancedMesh(new THREE.CircleGeometry(1, 14), new THREE.MeshBasicMaterial({
+        transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+      }), DERBY_BEAMS);
+      for (const mesh of [rays, dots]) {
+        mesh.frustumCulled = false;
+        mesh.visible = false;
+        mesh.renderOrder = 3;
+        this.scene.add(mesh);
+      }
     }
 
     this.scene.add(group);
     return {
       fixture: f, channels: indexChannels(f), group, head, lens, lensMaterial, beam, beamMaterial: beamMat,
       lensOffset: parts.lensOffset, rays, rayMaterial: rayMat, base, emitAcc: 0, key,
-      output: { r: 0, g: 0, b: 0, intensity: 0, pan: 0, tilt: 0, fog: 0, pattern: 0, speed: 0, hasMotion: false },
+      derby, dots, sheet, spin: 0, output: emptyOutput(),
     };
   }
 
@@ -245,8 +287,8 @@ export class StageRenderer {
   }
 
   private updateCamera() {
-    const halfW = (this.stage?.stageWidth ?? 10) / 2 + 1;
-    const halfH = 3.1;
+    const halfW = (this.stage ? hallEdges(this.stage).nave : 5) + 0.9;
+    const halfH = 3.9; // far enough to see the spots on the floor in front of the stage
     const tan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
     const { top, left, right, bottom } = this.insets;
     const freeHeight = Math.max(0.2, (this.height - top - bottom) / this.height);
@@ -257,9 +299,16 @@ export class StageRenderer {
     const el = THREE.MathUtils.degToRad(this.el);
     this.camera.position.set(
       this.target.x + dist * Math.sin(az) * Math.cos(el),
-      this.target.y + dist * Math.sin(el),
+      Math.max(EYE_HEIGHT, this.target.y + dist * Math.sin(el)),
       this.target.z + dist * Math.cos(az) * Math.cos(el),
     );
+    if (this.stage) {
+      // Someone in the hall stays between its walls; only a view from above goes past them.
+      const { left, nave } = hallEdges(this.stage);
+      const { x, y } = this.camera.position;
+      const above = THREE.MathUtils.clamp(y - this.stage.roomHeight + 1, 0, 1);
+      this.camera.position.x = THREE.MathUtils.lerp(THREE.MathUtils.clamp(x, left + 0.5, nave - 0.5), x, above);
+    }
     this.camera.lookAt(this.target);
     this.camera.updateMatrixWorld();
   }
@@ -280,13 +329,13 @@ export class StageRenderer {
     this.az = PRESETS[p].az;
     this.el = PRESETS[p].el;
     this.zoom = 1;
-    if (this.stage) this.target.set(0, this.stage.stageHeight + 1.7, this.stage.stageDepth * 0.6);
+    if (this.stage) this.target.set(0, this.stage.stageHeight + 1.2, this.stage.stageDepth * 0.6);
     this.updateCamera();
   }
 
   orbit(dx: number, dy: number) {
     this.az = THREE.MathUtils.clamp(this.az - dx * 0.3, -110, 110);
-    this.el = THREE.MathUtils.clamp(this.el + dy * 0.25, 2, 85);
+    this.el = THREE.MathUtils.clamp(this.el + dy * 0.25, -3, 85);
     this.updateCamera();
   }
 
@@ -302,7 +351,8 @@ export class StageRenderer {
     const up = this.temp2.setFromMatrixColumn(this.camera.matrixWorld, 1);
     this.target.addScaledVector(right, -dx * scale).addScaledVector(up, dy * scale);
     if (this.stage) {
-      this.target.x = THREE.MathUtils.clamp(this.target.x, -this.stage.roomWidth / 2, this.stage.roomWidth / 2);
+      const { left, right: far } = hallEdges(this.stage);
+      this.target.x = THREE.MathUtils.clamp(this.target.x, left, far);
       this.target.y = THREE.MathUtils.clamp(this.target.y, 0.3, this.stage.roomHeight);
       this.target.z = THREE.MathUtils.clamp(this.target.z, 0, this.stage.roomLength);
     }
@@ -384,7 +434,7 @@ export class StageRenderer {
       const aim = previous.mount !== 'floor' ? defaultAim('floor', f.category) : { tilt: previous.tilt, pan: previous.pan };
       return {
         mount: 'floor',
-        x: THREE.MathUtils.clamp(hit.x, -s.roomWidth / 2 + 0.3, s.roomWidth / 2 - 0.3),
+        x: THREE.MathUtils.clamp(hit.x, hallEdges(s).left + 0.3, hallEdges(s).right - 0.3),
         z: THREE.MathUtils.clamp(hit.z, 0.3, s.roomLength - 0.3),
         ...aim,
       };
@@ -420,7 +470,27 @@ export class StageRenderer {
       n.lensMaterial.uniforms.uColor.value.set(Math.min(1, out.r), Math.min(1, out.g), Math.min(1, out.b));
       n.lensMaterial.uniforms.uStrength.value = lit ? 1 : 0;
 
-      if (n.beam && n.beamMaterial) {
+      n.spin += dt * out.turn;
+
+      if (n.derby) {
+        n.beam!.visible = out.flash > 0.004;
+        if (n.beam!.visible) {
+          n.beamMaterial!.uniforms.uColor.value.set(1, 1, 1);
+          n.beamMaterial!.uniforms.uStrength.value = (0.1 + 0.3 * this.haze) * out.flash;
+          if (count < MAX_LIGHTS) {
+            const half = THREE.MathUtils.degToRad(DERBY_FLASH_ANGLE / 2);
+            lights.uPos.value[count].copy(n.group.position).addScaledVector(dir, n.lensOffset);
+            lights.uDir.value[count].copy(dir);
+            lights.uCol.value[count].setScalar(6 * out.flash);
+            lights.uCone.value[count].set(Math.cos(half * 1.12), Math.cos(half * 0.72));
+            count++;
+          }
+        }
+        this.updateDerby(n, dir, out);
+        bounceR += out.r;
+        bounceG += out.g;
+        bounceB += out.b;
+      } else if (n.beam && n.beamMaterial) {
         n.beam.visible = lit;
         if (lit) {
           n.beamMaterial.uniforms.uColor.value.set(Math.min(1, out.r), Math.min(1, out.g), Math.min(1, out.b));
@@ -438,7 +508,10 @@ export class StageRenderer {
           bounceB += out.b;
         }
       }
-      if (n.rays && n.rayMaterial) this.updateLaser(n, dir, out, time);
+      if (n.sheet) {
+        const from = this.temp2.copy(n.group.position).addScaledVector(dir, n.lensOffset);
+        n.sheet.update(dt, out, from, dir, this.haze, (ray) => this.landing(from, ray, this.facing));
+      }
       if (out.fog > 0.01 && n.fixture.category === 'fog') {
         smokeOn = true;
         this.emitSmoke(n, dir, out.fog, dt);
@@ -446,8 +519,8 @@ export class StageRenderer {
     });
 
     lights.uCount.value = count;
-    const ambient = 0.06 + this.stage.houseLights * 0.9;
-    lights.uAmbient.value.set(ambient + bounceR * 0.012, ambient + bounceG * 0.012, ambient * 1.04 + bounceB * 0.012);
+    const ambient = 0.006 + this.stage.houseLights * 0.9; // nearly black with the house lights off
+    lights.uAmbient.value.set(ambient + bounceR * 0.006, ambient + bounceG * 0.006, ambient * 1.04 + bounceB * 0.006);
 
     this.updateSmoke(dt, bounceR, bounceG, bounceB, ambient);
     this.haze = smokeOn ? Math.min(1, this.haze + dt * 0.35) : Math.max(0, this.haze - dt * 0.04);
@@ -460,37 +533,97 @@ export class StageRenderer {
     this.gl.getError();
   }
 
-  private updateLaser(n: FixtureNode, dir: THREE.Vector3, out: FixtureOutput, time: number) {
-    const rays = n.rays!;
-    const on = out.intensity > 0.004;
-    rays.visible = on;
+  /** Where a ray coming from the stage lands: its length, and the direction the surface faces. */
+  private landing(from: THREE.Vector3, ray: THREE.Vector3, normal: THREE.Vector3): number {
+    const stage = this.stage!;
+    const { left, right } = hallEdges(stage);
+    let best = stage.roomLength;
+    const plane = (axis: 'x' | 'y' | 'z', at: number, side: number, inside?: (x: number, y: number, z: number) => boolean) => {
+      const t = (at - from[axis]) / ray[axis];
+      if (!(t > 0.05) || t >= best) return;
+      if (inside && !inside(from.x + ray.x * t, from.y + ray.y * t, from.z + ray.z * t)) return;
+      best = t;
+      normal.set(0, 0, 0)[axis] = side;
+    };
+    const half = stage.stageWidth / 2;
+    const arch = stage.stageDepth - 0.5;
+    normal.set(0, 1, 0);
+    plane('y', 0, 1);
+    plane('y', stage.roomHeight, -1);
+    plane('x', left, 1);
+    plane('x', right, -1);
+    plane('z', stage.roomLength, -1);
+    plane('z', 0.06, 1);
+    plane('y', stage.stageHeight, 1, (x, _, z) => Math.abs(x) <= half && z <= stage.stageDepth);
+    for (const side of [-1, 1]) plane('x', side * half, -side, (_, y, z) => z < arch && y > stage.stageHeight);
+    return best;
+  }
+
+  /** Places the beams of a derby and the spots they make in the room. */
+  private updateDerby(n: FixtureNode, dir: THREE.Vector3, out: FixtureOutput) {
+    const beams = n.rays!;
+    const dots = n.dots!;
+    const on = out.level > 0.004 && out.palette.length > 0 && !!this.stage;
+    beams.visible = on;
+    dots.visible = on;
     if (!on) return;
-    n.rayMaterial!.uniforms.uColor.value.set(Math.min(1, out.r), Math.min(1, out.g), Math.min(1, out.b));
-    n.rayMaterial!.uniforms.uStrength.value = 0.55 + 0.45 * this.haze;
+    n.rayMaterial!.uniforms.uStrength.value = 0.4 + 0.45 * this.haze;
 
     const origin = this.temp2.copy(n.group.position).addScaledVector(dir, n.lensOffset);
     const right = new THREE.Vector3().crossVectors(dir, Y_AXIS).normalize();
     const up = new THREE.Vector3().crossVectors(right, dir).normalize();
-    const figure = Math.floor(out.pattern / 32) % 4;
-    const phase = time * (0.5 + out.speed * 3);
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
-    const scale = new THREE.Vector3(1, 15, 1);
+    const scale = new THREE.Vector3();
     const ray = new THREE.Vector3();
-    for (let i = 0; i < LASER_RAYS; i++) {
-      const t = i / (LASER_RAYS - 1) - 0.5;
-      let a = 0;
-      let b = 0;
-      if (figure === 0) { a = t * 0.9; b = Math.sin(phase) * 0.2; }
-      else if (figure === 1) { a = Math.sin(phase) * 0.45; b = t * 0.8; }
-      else if (figure === 2) { const w = i * 0.449 + phase; a = Math.cos(w) * 0.32; b = Math.sin(w) * 0.32; }
-      else { a = i % 2 ? t * 0.9 : Math.sin(phase) * 0.4; b = i % 2 ? Math.sin(phase) * 0.3 : t * 0.9; }
-      ray.copy(dir).addScaledVector(right, a).addScaledVector(up, b).normalize();
-      q.setFromUnitVectors(Y_AXIS, ray);
-      m.compose(origin, q, scale);
-      rays.setMatrixAt(i, m);
+    const at = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    const u = new THREE.Vector3();
+    const v = new THREE.Vector3();
+    const color = new THREE.Color();
+    const tint = new THREE.Color();
+    const none = new THREE.Matrix4().makeScale(0, 0, 0);
+    const spread = Math.tan(DERBY_BEAM_HALF);
+    for (let i = 0; i < DERBY_BEAMS; i++) {
+      const l = i % DERBY_LEDS.length;
+      const led = DERBY_LEDS[l];
+      if (!out.palette.includes(led)) {
+        beams.setMatrixAt(i, none);
+        dots.setMatrixAt(i, none);
+        continue;
+      }
+      const lens = Math.floor(i / DERBY_LEDS.length);
+      const column = lens % DERBY_COLUMNS;
+      const row = Math.floor(lens / DERBY_COLUMNS);
+      const turn = (n.spin + DERBY_LED_TURN[l]) * 2 * Math.PI;
+      const az = (column / (DERBY_COLUMNS - 1) - 0.5) * DERBY_FAN + Math.cos(turn) * DERBY_CIRCLE.az;
+      const el = DERBY_ROWS[row] + Math.sin(turn) * DERBY_CIRCLE.el;
+      ray.set(0, 0, 0).addScaledVector(dir, Math.cos(el) * Math.cos(az)).addScaledVector(right, Math.cos(el) * Math.sin(az)).addScaledVector(up, Math.sin(el)).normalize();
+      const length = this.landing(origin, ray, normal);
+      const radius = spread * length;
+      q.setFromUnitVectors(DOWN, ray);
+      beams.setMatrixAt(i, m.compose(origin, q, scale.set(radius, length, radius)));
+      color.setRGB(led[0] * out.level, led[1] * out.level, led[2] * out.level);
+      // Haze throws light forward: the beams coming at the viewer stand out, the others are
+      // hardly seen before the spot they make.
+      const forward = Math.max(0, ray.dot(at.copy(this.camera.position).sub(origin).normalize()));
+      beams.setColorAt(i, tint.copy(color).multiplyScalar(0.1 + 0.9 * forward ** 5));
+
+      // The spot stretches along the beam when it lands at an angle.
+      const facing = Math.max(0.2, Math.abs(ray.dot(normal)));
+      at.copy(origin).addScaledVector(ray, length).addScaledVector(normal, 0.02);
+      u.copy(ray).addScaledVector(normal, -ray.dot(normal));
+      if (u.lengthSq() < 1e-6) u.copy(right).addScaledVector(normal, -right.dot(normal));
+      u.normalize();
+      v.crossVectors(normal, u);
+      m.makeBasis(u.multiplyScalar((radius * 1.3) / facing), v.multiplyScalar(radius * 1.3), normal).setPosition(at);
+      dots.setMatrixAt(i, m);
+      dots.setColorAt(i, color);
     }
-    rays.instanceMatrix.needsUpdate = true;
+    beams.instanceMatrix.needsUpdate = true;
+    dots.instanceMatrix.needsUpdate = true;
+    if (beams.instanceColor) beams.instanceColor.needsUpdate = true;
+    if (dots.instanceColor) dots.instanceColor.needsUpdate = true;
   }
 
   private emitSmoke(n: FixtureNode, dir: THREE.Vector3, level: number, dt: number) {

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 import { Stage } from '../types';
+import { hallEdges } from './geometry';
 import { Pattern, surfaceMaterial } from './materials';
 
 function plane(w: number, h: number, material: THREE.Material, pos: [number, number, number], rot: [number, number, number]) {
@@ -71,53 +72,125 @@ function buildTruss(stage: Stage): THREE.BufferGeometry {
   return mergeGeometries(parts.map((g) => g.toNonIndexed()));
 }
 
-function buildTables(stage: Stage) {
-  const parts: THREE.BufferGeometry[] = [];
-  // Two blocks of tables with a central aisle, so that nothing hides the stage.
-  const outer = stage.roomWidth / 2 - 1.5;
-  const inner = Math.min(outer, 2.7);
-  for (let z = stage.stageDepth + 3.6; z < stage.roomLength - 6; z += 3.6) {
-    for (const x of [-outer, -inner, inner, outer]) {
-      parts.push(new THREE.CylinderGeometry(0.85, 0.85, 0.04, 28).translate(x, 0.76, z).toNonIndexed());
-      parts.push(new THREE.CylinderGeometry(0.85, 0.92, 0.72, 28, 1, true).translate(x, 0.38, z).toNonIndexed());
-    }
+/** Pendant lamps near the stage, those further back would hide the view: x, distance from the stage front, height, colour. */
+const LAMPS: [number, number, number, number][] = [
+  [-2.35, 5.8, 3.45, 0xd8d2c4], [-1.5, 6.4, 2.85, 0x777d80], [-1.6, 4.8, 3.25, 0xb3122a], [1.9, 3.4, 2.95, 0xd8d2c4],
+  [1.75, 2.2, 3.5, 0xb3122a], [2.9, 3, 3.3, 0x777d80],
+];
+
+function buildLamps(stage: Stage, group: THREE.Group) {
+  const cords: THREE.BufferGeometry[] = [];
+  const bulbs: THREE.BufferGeometry[] = [];
+  const shades = new Map<number, THREE.BufferGeometry[]>();
+  for (const [x, ahead, y, color] of LAMPS) {
+    const z = stage.stageDepth + ahead;
+    if (z > stage.roomLength || y > stage.roomHeight - 0.3) continue;
+    cords.push(new THREE.CylinderGeometry(0.006, 0.006, stage.roomHeight - y, 4).translate(x, (stage.roomHeight + y) / 2, z).toNonIndexed());
+    bulbs.push(new THREE.SphereGeometry(0.055, 10, 8).translate(x, y - 0.03, z).toNonIndexed());
+    const shade = [
+      new THREE.CylinderGeometry(0.035, 0.07, 0.12, 14, 1).translate(x, y + 0.11, z).toNonIndexed(),
+      new THREE.CylinderGeometry(0.07, 0.23, 0.09, 20, 1).translate(x, y + 0.01, z).toNonIndexed(),
+    ];
+    shades.set(color, [...(shades.get(color) ?? []), ...shade]);
   }
-  return new THREE.Mesh(mergeGeometries(parts), surfaceMaterial(0x8e8c86));
+  if (!cords.length) return;
+  group.add(new THREE.Mesh(mergeGeometries(cords), surfaceMaterial(0x101010)));
+  group.add(new THREE.Mesh(mergeGeometries(bulbs), surfaceMaterial(0xffffff)));
+  shades.forEach((parts, color) => group.add(new THREE.Mesh(mergeGeometries(parts), surfaceMaterial(color))));
 }
 
-/** Builds the village hall facing its stage. */
+/** Height of the painted wall under the curtains. */
+const DADO = 1.25;
+
+/** Builds the village hall facing its stage, after a photo of the real one. */
 export function buildRoom(stage: Stage): THREE.Group {
   const group = new THREE.Group();
-  const { roomWidth: W, roomLength: L, roomHeight: H, stageWidth: SW, stageDepth: SD, stageHeight: SH } = stage;
+  const { roomLength: L, roomHeight: H, stageWidth: SW, stageDepth: SD, stageHeight: SH } = stage;
+  const { left, nave, right, hasAisle } = hallEdges(stage);
   const cz = L / 2;
+  const add = (...args: Parameters<typeof plane>) => group.add(plane(...args));
+  const solid = (material: THREE.Material, ...boxes: THREE.BufferGeometry[]) => group.add(new THREE.Mesh(mergeGeometries(boxes), material));
+  const FRONT: [number, number, number] = [0, 0, 0];
+  const FLOOR: [number, number, number] = [-Math.PI / 2, 0, 0];
+  const CEILING: [number, number, number] = [Math.PI / 2, 0, 0];
 
-  const wall = surfaceMaterial(0x8d8a84, Pattern.wall);
-  group.add(plane(W, L, surfaceMaterial(0x8a5f3a, Pattern.wood), [0, 0, cz], [-Math.PI / 2, 0, 0]));
-  group.add(plane(W, L, surfaceMaterial(0x4e4d4b), [0, H, cz], [Math.PI / 2, 0, 0]));
-  group.add(plane(W, H, wall, [0, H / 2, 0], [0, 0, 0]));
-  group.add(plane(L, H, wall, [-W / 2, H / 2, cz], [0, Math.PI / 2, 0]));
-  group.add(plane(L, H, wall, [W / 2, H / 2, cz], [0, -Math.PI / 2, 0]));
+  const aqua = surfaceMaterial(0xa3d6d2, Pattern.plinth);
+  const greyCurtain = surfaceMaterial(0x6b7179, Pattern.curtain);
+  const ochre = surfaceMaterial(0xb8661c, Pattern.curtain);
+  const tiles = surfaceMaterial(0xb7aa9d, Pattern.tiles);
+  const ceiling = surfaceMaterial(0xb98f7d, Pattern.ceiling);
+  const blueGrey = surfaceMaterial(0x6b8799);
 
-  // Stage platform.
-  const deck = surfaceMaterial(0x2e3038, Pattern.deck);
-  group.add(plane(SW, SD, deck, [0, SH, SD / 2], [-Math.PI / 2, 0, 0]));
-  group.add(plane(SW, SH, surfaceMaterial(0x17181c), [0, SH / 2, SD], [0, 0, 0]));
+  // Floors: a grey strip at the foot of the stage, the wooden dance floor, tiles in the aisle.
+  const strip = 1.2;
+  add(nave - left, strip + SD, surfaceMaterial(0x77736f, Pattern.tiles), [(left + nave) / 2, 0, (strip + SD) / 2], FLOOR);
+  add(nave - left, L - SD - strip, surfaceMaterial(0x7d5f4a, Pattern.wood), [(left + nave) / 2, 0, (L + SD + strip) / 2], FLOOR);
+  add(nave - left, L, ceiling, [(left + nave) / 2, H, cz], CEILING);
+
+  // Left wall, and the end of the hall behind the public.
+  add(L, DADO, aqua, [left, DADO / 2, cz], [0, Math.PI / 2, 0]);
+  add(L, H - DADO, greyCurtain, [left, (H + DADO) / 2, cz], [0, Math.PI / 2, 0]);
+  add(right - left, H, surfaceMaterial(0xa9c6c4, Pattern.plinth), [(left + right) / 2, H / 2, L], [0, Math.PI, 0]);
+
+  // Stage wall: its opening, between grey curtains.
+  const wallZ = SD - 0.5;
+  const open = SW / 2 - 0.65;
+  const top = Math.min(H - 0.12, SH + 3.1);
   for (const side of [-1, 1]) {
-    group.add(plane(SD, SH, surfaceMaterial(0x17181c), [(side * SW) / 2, SH / 2, SD / 2], [0, (side * Math.PI) / 2, 0]));
+    const edge = side < 0 ? left : nave;
+    const w = Math.abs(edge) - open;
+    const x = side * (open + w / 2);
+    add(w, DADO, aqua, [x, DADO / 2, wallZ], FRONT);
+    add(w, H - DADO, greyCurtain, [x, (H + DADO) / 2, wallZ], FRONT);
+    // The stage box behind it, and the ochre drapes of the opening.
+    add(wallZ, H - SH, ochre, [side * SW / 2, (H + SH) / 2, wallZ / 2], [0, -side * Math.PI / 2, 0]);
+    add(0.5, top - SH, ochre, [side * (open - 0.25), (top + SH) / 2, wallZ - 0.02], FRONT);
+  }
+  add(2 * open, H - top, greyCurtain, [0, (H + top) / 2, wallZ], FRONT);
+  add(2 * open, 0.42, surfaceMaterial(0xc0701f, Pattern.curtain), [0, top - 0.21, wallZ + 0.03], FRONT);
+  add(SW, H - SH, ochre, [0, (H + SH) / 2, 0.06], FRONT);
+  add(SW, wallZ, surfaceMaterial(0x2a2320), [0, H - 0.01, wallZ / 2], CEILING);
+
+  // Platform: painted front with its blue edge, steps on the right.
+  add(SW, SD, surfaceMaterial(0x4c3d33, Pattern.deck), [0, SH, SD / 2], FLOOR);
+  add(SW, SH, aqua, [0, SH / 2, SD], FRONT);
+  for (const side of [-1, 1]) add(SD, SH, aqua, [side * SW / 2, SH / 2, SD / 2], [0, side * Math.PI / 2, 0]);
+  const steps = 4;
+  const stepW = (nave - SW / 2) / steps;
+  if (SH > 0.1) {
+    solid(surfaceMaterial(0x3a97cf), box(SW + 0.06, 0.13, 0.05, 0, SH - 0.055, SD + 0.01));
+    solid(surfaceMaterial(0xb9c9c4), ...Array.from({ length: steps }, (_, i) => {
+      const h = SH * (1 - i / steps) - 0.08;
+      return box(stepW, h, 0.9, SW / 2 + stepW * (i + 0.5), h / 2, SD - 0.05);
+    }));
   }
 
-  // Backdrop and side curtains.
-  const curtain = surfaceMaterial(0x2c2f45, Pattern.curtain);
-  const curtainH = H - SH;
-  group.add(plane(SW, curtainH, curtain, [0, SH + curtainH / 2, 0.06], [0, 0, 0]));
-  const wing = 1.1;
-  for (const side of [-1, 1]) {
-    group.add(plane(wing, curtainH, curtain, [(side * (SW - wing)) / 2, SH + curtainH / 2, SD - 0.05], [0, 0, 0]));
+  // Aisle: a beam on pillars, and a ceiling going down to the outer wall.
+  if (hasAisle) {
+    const low = Math.min(H, Math.max(2.4, H - 1.5));
+    const w = right - nave;
+    const slope = Math.atan2(H - low, w);
+    const far = SD - 0.5;
+    add(w, L - far, tiles, [nave + w / 2, 0, (L + far) / 2], FLOOR);
+    const roof = plane(Math.hypot(w, H - low), L - far, ceiling, [nave + w / 2, (H + low) / 2, (L + far) / 2], CEILING);
+    roof.rotation.set(Math.PI / 2, slope, 0);
+    group.add(roof);
+    add(w, H, surfaceMaterial(0xb9d0cc, Pattern.plinth), [nave + w / 2, H / 2, far], FRONT);
+    add(L - far, H, surfaceMaterial(0xb9d0cc, Pattern.plinth), [right, H / 2, (L + far) / 2], [0, -Math.PI / 2, 0]);
+    solid(blueGrey, box(0.4, 0.7, L - far, nave + 0.2, H - 0.35, (L + far) / 2));
+    for (let z = SD + 6.5; z < L - 1; z += 6.5) solid(blueGrey, box(0.55, H, 0.55, nave + 0.25, H / 2, z));
+    if (w > 3) {
+      solid(surfaceMaterial(0xdf9468), box(0.95, 2.05, 0.05, nave + 1.95, 1.025, far + 0.03));
+      solid(surfaceMaterial(0xcfd6d4), box(0.9, 0.65, 0.1, nave + 0.95, 0.5, far + 0.08));
+      solid(surfaceMaterial(0xb3122a), box(0.13, 0.5, 0.13, nave + 0.4, 1, far + 0.1));
+    }
+  } else {
+    add(L, DADO, aqua, [right, DADO / 2, cz], [0, -Math.PI / 2, 0]);
+    add(L, H - DADO, greyCurtain, [right, (H + DADO) / 2, cz], [0, -Math.PI / 2, 0]);
   }
-  // Valance above the stage opening.
-  group.add(plane(SW, 0.9, curtain, [0, H - 0.45, SD - 0.04], [0, 0, 0]));
+  solid(surfaceMaterial(0xcfd6d4), box(0.1, 0.65, 1, left + 0.09, 0.5, SD + 2.2)); // radiator
 
+  buildLamps(stage, group);
   group.add(new THREE.Mesh(buildTruss(stage), surfaceMaterial(0x8a8d96)));
-  group.add(buildTables(stage));
   return group;
 }

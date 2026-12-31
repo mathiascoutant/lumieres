@@ -7,16 +7,24 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"lumieres/backend/internal/artnet"
+	"lumieres/backend/internal/audio"
 	"lumieres/backend/internal/catalog"
 	"lumieres/backend/internal/engine"
 	"lumieres/backend/internal/model"
+	"lumieres/backend/internal/nowplaying"
 	"lumieres/backend/internal/rdm"
+	"lumieres/backend/internal/show"
+	"lumieres/backend/internal/soundboard"
+	"lumieres/backend/internal/spotify"
 	"lumieres/backend/internal/store"
+	"lumieres/backend/internal/tracks"
 )
 
 type Server struct {
@@ -26,12 +34,46 @@ type Server struct {
 	catalog *catalog.Service
 	rdm     *rdm.Client
 	hub     *Hub
+	music   *audio.Listener
+	playing *nowplaying.Watcher
+	tracks  *tracks.Tracker // what is remembered of the tracks heard
+	sounds  *soundboard.Player
+	spotify *spotify.Client
+	// soundsDir holds the audio files and icons of the sound board.
+	soundsDir string
+
+	autoMu      sync.Mutex
+	autoForced  string // style chosen by the user, "" to follow the track
+	autoStyle   string
+	autoFrom    string
+	resolver    show.Resolver
+	followAsked bool // "Suivre la musique" is on: keep listening when the show stops
+	cueTrack    string
+	cueParts    []show.Part
+	cueLines    []float64
 	// nodeURL overrides the address of the gateway, to work without the board.
 	nodeURL string
 }
 
-func New(st *store.Store, en *engine.Engine, an *artnet.Sender, cat *catalog.Service, nodeURL string) *Server {
-	s := &Server{store: st, engine: en, artnet: an, catalog: cat, rdm: rdm.NewClient(), hub: newHub(), nodeURL: nodeURL}
+func New(st *store.Store, en *engine.Engine, an *artnet.Sender, cat *catalog.Service, nodeURL, soundsDir, tracksDir string, sp *spotify.Client) *Server {
+	playing := nowplaying.New()
+	s := &Server{store: st, engine: en, artnet: an, catalog: cat, rdm: rdm.NewClient(), hub: newHub(), nodeURL: nodeURL,
+		playing: playing, tracks: tracks.New(tracksDir), soundsDir: soundsDir, spotify: sp}
+	s.playing.Watch(s.hub.watched)
+	s.sounds = soundboard.New(s.pushStatus)
+	s.music = audio.NewListener(func() bool { return playing.Now().Playing }, s.sounds.Ducking, s.tracks)
+	track := ""
+	playing.OnReading(func(np model.NowPlaying, at time.Time) {
+		if np.Playing && np.ID != track {
+			track = np.ID
+			s.music.NewTrack()
+		}
+		if clock, ok := s.music.Clock(at); ok && np.App == "Spotify" {
+			s.tracks.Reading(np.ID, np.Artist+" - "+np.Title, np.Duration, np.Position, clock, np.Playing)
+		}
+	})
+	en.SetMusicSource(s.music.Music)
+	en.SetCueSource(s.cues)
 	s.syncEngine()
 	st.OnReload(func() {
 		s.syncEngine()
@@ -45,6 +87,43 @@ func (s *Server) syncEngine() {
 	s.engine.SetScenes(s.store.Scenes())
 	settings := s.store.Settings()
 	s.artnet.Configure(settings.ArtnetTarget, settings.Universe)
+	s.music.SetLead(leadMs(settings))
+}
+
+func leadMs(st model.Settings) *int {
+	if st.LeadMs == nil {
+		return nil
+	}
+	ms := max(-500, min(500, *st.LeadMs))
+	return &ms
+}
+
+// cues tells the show what is known ahead about the track playing: where Spotify
+// is in it and its structure, read from its dated lyrics.
+func (s *Server) cues() show.Cues {
+	np, pos, lines, ok := s.playing.Track()
+	if !ok {
+		return show.Cues{}
+	}
+	var c show.Cues
+	if clock, ok := s.music.Clock(time.Now()); ok {
+		if p, st, exact, ok := s.tracks.Position(clock); ok && math.Abs(p-pos) < 1 { // not after a change of track not seen yet
+			pos = p
+			c.Exact, c.Drops, c.Lifts = exact, st.Drops, st.Lifts
+			c.Sections = st.Sections
+		}
+	}
+	c.Pos = pos + s.music.Lead()
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	if len(lines) > 0 && s.cueTrack != np.ID+np.Title {
+		s.cueTrack = np.ID + np.Title
+		s.cueParts, s.cueLines = show.Structure(lines, np.Duration)
+	}
+	if len(lines) > 0 && len(s.cueParts) > 0 {
+		c.Known, c.Parts, c.Lines = true, s.cueParts, s.cueLines
+	}
+	return c
 }
 
 // Frame sends a computed universe to the lights and to the connected devices.
@@ -55,6 +134,7 @@ func (s *Server) Frame(frame engine.Frame) {
 
 // RunStatus pushes the state regularly so that the node and database indicators stay true.
 func (s *Server) RunStatus(ctx context.Context) {
+	go s.playing.Run(ctx)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -62,23 +142,78 @@ func (s *Server) RunStatus(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			s.updateAuto()
 			s.pushStatus()
 		}
 	}
 }
 
+// AutoStatus describes the automatic show for the app.
+type AutoStatus struct {
+	Style     string            `json:"style"`
+	StyleName string            `json:"styleName"`
+	From      string            `json:"from"`   // show.From*: track, sound or chosen; "" before anything is known
+	Forced    string            `json:"forced"` // style chosen by the user, "" when automatic
+	Track     *model.NowPlaying `json:"track,omitempty"`
+	Next      show.Upcoming     `json:"next"`
+	LeadMs    int               `json:"leadMs"`
+	Learned   bool              `json:"learned"` // the track was heard before: its drops are known ahead
+}
+
+// updateAuto settles the style of the automatic show from the track playing and
+// the sound heard, and hands it to the engine with its ambiance.
+func (s *Server) updateAuto() {
+	if !s.engine.Status().AutoShow {
+		return
+	}
+	np := s.playing.Now()
+	heard := s.music.Music()
+	s.music.SetTempoHint(np.BPM)
+	s.autoMu.Lock()
+	style, from := s.resolver.Resolve(time.Now(), s.autoForced, np, heard)
+	s.autoStyle, s.autoFrom = style, from
+	s.autoMu.Unlock()
+	s.engine.SetAutoStyle(style, show.Ambiance(style, s.store.Settings().Ambiances))
+}
+
+func (s *Server) autoStatus() *AutoStatus {
+	if !s.engine.Status().AutoShow {
+		return nil
+	}
+	// The engine is asked first: its tick takes autoMu (through cues) under its own lock.
+	next, lead := s.engine.AutoNext(), int(math.Round(s.music.Lead()*1000))
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	st := &AutoStatus{Style: s.autoStyle, From: s.autoFrom, Forced: s.autoForced, Next: next, LeadMs: lead}
+	if clock, ok := s.music.Clock(time.Now()); ok {
+		_, _, st.Learned, _ = s.tracks.Position(clock)
+	}
+	if def, ok := show.StyleByID(st.Style); ok {
+		st.StyleName = def.Name
+	}
+	if np := s.playing.Now(); np.Title != "" {
+		st.Track = &np
+	}
+	return st
+}
+
 type statusMessage struct {
 	Type string `json:"type"`
 	engine.Status
-	Output artnet.Status `json:"output"`
-	DB     struct {
+	Output artnet.Status      `json:"output"`
+	Auto   *AutoStatus        `json:"auto,omitempty"`
+	Sound  *soundboard.Status `json:"sound"`
+	// Player is the music playing on the Mac, Spotify the link with the account.
+	Player  *PlayerStatus  `json:"player"`
+	Spotify spotify.Status `json:"spotify"`
+	DB      struct {
 		Connected bool `json:"connected"`
 		Pending   int  `json:"pending"`
 	} `json:"db"`
 }
 
 func (s *Server) status() statusMessage {
-	m := statusMessage{Type: "status", Status: s.engine.Status(), Output: s.artnet.Status()}
+	m := statusMessage{Type: "status", Status: s.engine.Status(), Output: s.artnet.Status(), Auto: s.autoStatus(), Sound: s.sounds.Status(), Player: s.player(), Spotify: s.spotify.Status()}
 	m.DB.Connected, m.DB.Pending = s.store.DBStatus()
 	return m
 }
@@ -110,6 +245,15 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /api/profiles", s.createProfile)
 	mux.HandleFunc("DELETE /api/profiles/{id}", s.deleteProfile)
+
+	mux.HandleFunc("POST /api/sounds", s.saveSound)
+	mux.HandleFunc("PUT /api/sounds/{id}", s.saveSound)
+	mux.HandleFunc("DELETE /api/sounds/{id}", s.deleteSound)
+	mux.HandleFunc("GET /api/sounds/{id}/image", s.soundImage)
+
+	mux.HandleFunc("POST /api/spotify", s.linkSpotify)
+	mux.HandleFunc("DELETE /api/spotify", s.unlinkSpotify)
+	mux.HandleFunc("GET "+SpotifyCallback, s.spotifyCallback)
 
 	mux.HandleFunc("PUT /api/stage", s.putStage)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
@@ -143,8 +287,10 @@ func (s *Server) getBootstrap(w http.ResponseWriter, _ *http.Request) {
 		"fixtures": s.store.Fixtures(),
 		"scenes":   s.store.Scenes(),
 		"profiles": s.store.Profiles(),
+		"sounds":   s.store.Sounds(),
 		"stage":    s.store.Stage(),
 		"settings": s.store.Settings(),
+		"show":     show.GetCatalog(),
 	})
 }
 
@@ -279,6 +425,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	s.store.SaveSettings(st)
 	s.artnet.Configure(st.ArtnetTarget, st.Universe)
+	s.music.SetLead(leadMs(st))
 	s.hub.broadcastJSON(map[string]any{"type": "settings", "settings": st})
 	writeJSON(w, http.StatusOK, st)
 }
@@ -341,6 +488,14 @@ func (s *Server) catalogUnlinkBarcode(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// hostURL writes an address in a URL. An IPv6 one goes between brackets, its zone escaped.
+func hostURL(ip string) string {
+	if strings.Contains(ip, ":") {
+		ip = "[" + strings.Replace(ip, "%", "%25", 1) + "]"
+	}
+	return "http://" + ip
+}
+
 // gatewayURL is the discovered gateway, or the one forced in the settings.
 func (s *Server) gatewayURL() (string, error) {
 	if s.nodeURL != "" {
@@ -348,10 +503,10 @@ func (s *Server) gatewayURL() (string, error) {
 	}
 	st := s.artnet.Status()
 	if st.Online {
-		return "http://" + st.NodeIP, nil
+		return hostURL(st.NodeIP), nil
 	}
 	if st.Target != "" && st.Target != "broadcast" {
-		return "http://" + st.Target, nil
+		return hostURL(st.Target), nil
 	}
 	return "", errors.New("Passerelle DMX non détectée : vérifie que la carte ESP32 est allumée et sur le même réseau")
 }

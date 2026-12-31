@@ -1,11 +1,12 @@
 import * as Haptics from 'expo-haptics';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { channelTypeLabels, hsvToRgb, rgbToHsv } from '../lib/dmx';
-import { colors, radius, space, type } from '../theme';
+import { colors, space, type } from '../theme';
 import { Channel, ChannelType, Fixture } from '../types';
-import { Chip, Icon, Section, Slider } from '../ui';
+import { Button, Chip, Slider } from '../ui';
+import { FogButton } from './FogButton';
 
 const SWATCHES: { name: string; rgb: [number, number, number] }[] = [
   { name: 'Rouge', rgb: [255, 0, 0] },
@@ -24,6 +25,9 @@ const SWATCHES: { name: string; rgb: [number, number, number] }[] = [
 const HUE_STOPS = ['#ff0000', '#ffff00', '#00ff00', '#00ffff', '#0000ff', '#ff00ff', '#ff0000'] as const;
 const SINGLE_COLORS: ChannelType[] = ['white', 'amber', 'uv'];
 const SINGLE_TINT: Partial<Record<ChannelType, string>> = { white: '#FFFFFF', amber: '#FF9F0A', uv: '#7D5CFF' };
+/** Useful at a glance. The rest waits behind a button: a laser alone has fifteen of them. */
+const COMMON: ChannelType[] = ['color', 'pattern', 'strobe', 'pan', 'tilt', 'speed'];
+const MAX_COMMON = 4;
 const CORE: ChannelType[] = ['dimmer', 'red', 'green', 'blue', 'white', 'amber', 'uv', 'fog'];
 
 interface Props {
@@ -39,6 +43,7 @@ const pct = (v: number) => `${Math.round((v / 255) * 100)} %`;
 
 /** Controls for what the selected fixtures can actually do. Works for one or several. */
 export function FixtureControls({ fixtures, getValue, onChange, fogAsButton }: Props) {
+  const [more, setMore] = useState(false);
   const first = fixtures[0];
   if (!first) return null;
   const has = (t: ChannelType) => fixtures.some((f) => f.channels.some((c) => c.type === t));
@@ -60,6 +65,14 @@ export function FixtureControls({ fixtures, getValue, onChange, fogAsButton }: P
     if (!CORE.includes(c.type) && !others.has(c.key) && !c.label.toLowerCase().includes('non utilis')) others.set(c.key, c);
   }));
 
+  const all = [...others.values()];
+  const common = all.filter((c) => COMMON.includes(c.type)).sort((a, b) => COMMON.indexOf(a.type) - COMMON.indexOf(b.type)).slice(0, MAX_COMMON);
+  const rest = all.filter((c) => !common.includes(c));
+  const extra = (c: Channel) => {
+    const f = fixtures.find((x) => x.channels.some((y) => y.key === c.key))!;
+    return <ChannelControl key={c.key} channel={c} value={getValue(f, c.key)} onChange={(v) => onChange({ [c.key]: v })} />;
+  };
+
   return (
     <View style={{ gap: space.lg }}>
       {lightFixture ? (
@@ -72,12 +85,13 @@ export function FixtureControls({ fixtures, getValue, onChange, fogAsButton }: P
         <Slider key={t} label={channelTypeLabels[t]} value={read(t)} format={pct} tint={SINGLE_TINT[t]} onChange={(v) => onChange({ [t]: v })} />
       ))}
       {has('fog') ? (
-        fogAsButton ? <FogButton onChange={onChange} /> : <Slider label="Fumée" value={read('fog')} format={pct} onChange={(v) => onChange({ fog: v })} />
+        fogAsButton ? <FogButton heavy={fixtures.filter((f) => f.channels.some((c) => c.type === 'fog')).every((f) => f.fog?.heavy)} onChange={onChange} /> : <Slider label="Fumée" value={read('fog')} format={pct} onChange={(v) => onChange({ fog: v })} />
       ) : null}
-      {[...others.values()].map((c) => {
-        const f = fixtures.find((x) => x.channels.some((y) => y.key === c.key))!;
-        return <ChannelControl key={c.key} channel={c} value={getValue(f, c.key)} onChange={(v) => onChange({ [c.key]: v })} />;
-      })}
+      {common.map(extra)}
+      {more ? rest.map(extra) : null}
+      {rest.length > 0 ? (
+        <Button compact icon={more ? 'chevron-up' : 'chevron-down'} label={more ? 'Moins de réglages' : `Plus de réglages (${rest.length})`} onPress={() => setMore(!more)} />
+      ) : null}
     </View>
   );
 }
@@ -128,7 +142,7 @@ function ColorControl({ r, g, b, hasWhite, onChange }: {
   const [pr, pg, pb] = hsvToRgb(hue.current, 1);
 
   return (
-    <Section title="Couleur">
+    <View style={{ gap: space.md }}>
       <View style={styles.swatches}>
         {SWATCHES.map((c) => {
           const active = c.rgb[0] === r && c.rgb[1] === g && c.rgb[2] === b;
@@ -143,52 +157,14 @@ function ColorControl({ r, g, b, hasWhite, onChange }: {
       <Slider label="Teinte" value={hue.current} max={359} format={(v) => `${Math.round(v)}°`} gradient={HUE_STOPS} onChange={(v) => set(v, sat)} />
       <Slider label="Saturation" value={Math.round(sat * 100)} max={100} format={(v) => `${Math.round(v)} %`}
         gradient={['#ffffff', `rgb(${pr},${pg},${pb})`]} onChange={(v) => set(hue.current, v / 100)} />
-    </Section>
-  );
-}
-
-/** Fires only while held. The repeat is what the server's fog safety timeout waits for. */
-function FogButton({ onChange }: { onChange: (v: Record<string, number>) => void }) {
-  const [held, setHeld] = useState(false);
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const stop = () => {
-    if (timer.current) clearInterval(timer.current);
-    timer.current = null;
-    setHeld(false);
-    onChange({ fog: 0 });
-  };
-  useEffect(() => () => { if (timer.current) clearInterval(timer.current); }, []);
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="Maintenir pour envoyer la fumée"
-      onPressIn={() => {
-        setHeld(true);
-        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-        onChange({ fog: 255 });
-        timer.current = setInterval(() => onChange({ fog: 255 }), 500);
-      }}
-      onPressOut={stop}
-      style={[styles.fog, held && { backgroundColor: colors.accent }]}
-    >
-      <Icon name="weather-fog" size={24} color={held ? colors.onAccent : colors.text} />
-      <Text style={{ color: held ? colors.onAccent : colors.text, fontSize: 15, fontWeight: '600' }}>
-        {held ? 'Fumée en cours' : 'Maintenir pour la fumée'}
-      </Text>
-    </Pressable>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   wrap: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm },
   swatches: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm },
-  swatch: { width: 46, height: 46, borderRadius: 23, padding: 3, borderWidth: 2, borderColor: 'transparent' },
+  swatch: { width: 52, height: 52, borderRadius: 26, padding: 3, borderWidth: 3, borderColor: 'transparent' },
   swatchActive: { borderColor: colors.text },
-  swatchFill: { flex: 1, borderRadius: 20 },
-  fog: {
-    minHeight: 72, borderRadius: radius.lg, backgroundColor: colors.surface2, flexDirection: 'row', alignItems: 'center',
-    justifyContent: 'center', gap: space.sm,
-  },
+  swatchFill: { flex: 1, borderRadius: 22 },
 });

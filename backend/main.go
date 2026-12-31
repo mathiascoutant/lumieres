@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log"
@@ -9,15 +10,18 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
 
+	"lumieres/backend/internal/announce"
 	"lumieres/backend/internal/api"
 	"lumieres/backend/internal/artnet"
 	"lumieres/backend/internal/catalog"
 	"lumieres/backend/internal/engine"
+	"lumieres/backend/internal/spotify"
 	"lumieres/backend/internal/store"
 )
 
@@ -33,7 +37,8 @@ func main() {
 		log.Fatalf("art-net: %v", err)
 	}
 	cat := catalog.New(dataDir, os.Getenv("UPCITEMDB_KEY"))
-	srv := api.New(st, en, an, cat, os.Getenv("DMX_GATEWAY_URL"))
+	sp := spotify.New(filepath.Join(dataDir, "spotify.json"), "http://127.0.0.1:"+port+api.SpotifyCallback)
+	srv := api.New(st, en, an, cat, os.Getenv("DMX_GATEWAY_URL"), filepath.Join(dataDir, "sounds"), filepath.Join(dataDir, "tracks"), sp)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -51,10 +56,15 @@ func main() {
 		_ = httpSrv.Shutdown(shutdown)
 	}()
 
-	log.Printf("Lumières prêt : http://%s:%s", localIP(), port)
+	if n, err := strconv.Atoi(port); err == nil {
+		go announce.Run(ctx, n)
+	}
+	log.Printf("Lumières prêt : http://%s", net.JoinHostPort(cmp.Or(announce.LocalIP(), "localhost"), port))
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http: %v", err)
 	}
+
+	srv.Close()
 
 	// Leave the room dark rather than frozen on the last look.
 	var dark [512]byte
@@ -69,13 +79,4 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
-}
-
-func localIP() string {
-	conn, err := net.Dial("udp4", "8.8.8.8:80") // no packet is sent, this only picks the route
-	if err != nil {
-		return "localhost"
-	}
-	defer conn.Close()
-	return conn.LocalAddr().(*net.UDPAddr).IP.String()
 }

@@ -1,4 +1,4 @@
-import { Channel, ChannelType, Fixture } from '../types';
+import { Channel, ChannelType, Fixture, Scene, Step } from '../types';
 
 export const channelTypeLabels: Record<ChannelType, string> = {
   dimmer: 'Intensité', red: 'Rouge', green: 'Vert', blue: 'Bleu', white: 'Blanc', amber: 'Ambre', uv: 'UV',
@@ -89,4 +89,25 @@ export function lookColor(values: Record<string, number> | undefined): string | 
   const b = Math.min(255, (values.blue ?? 0) + white + (values.uv ?? 0) * 0.5);
   if (r + g + b === 0) return values.dimmer ? '#E8EAEE' : null;
   return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
+}
+
+/** The first colour of a step, null when it only plays with intensity. */
+export function stepColor(step: Step): string | null {
+  for (const id of Object.keys(step.looks)) {
+    const c = lookColor(step.looks[id]);
+    if (c) return c;
+  }
+  return null;
+}
+
+const GRADIENT_STOPS = 4;
+
+/** A few colours telling a scene apart, however many steps it has. */
+export function sceneGradient(scene: Scene): [string, string, ...string[]] {
+  const found = [...new Set(scene.steps.map(stepColor).filter((c): c is string => !!c))];
+  const picked = found.length > GRADIENT_STOPS
+    ? Array.from({ length: GRADIENT_STOPS }, (_, i) => found[Math.floor((i * found.length) / GRADIENT_STOPS)])
+    : found;
+  const first = picked[0] ?? scene.color;
+  return [first, picked[1] ?? first, ...picked.slice(2)];
 }

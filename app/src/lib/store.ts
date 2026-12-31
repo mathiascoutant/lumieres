@@ -1,9 +1,9 @@
 import { create } from 'zustand';
 
-import { DetectedDevice, Fixture, Look, Profile, Scene, Settings, Stage, Status } from '../types';
+import { DetectedDevice, Fixture, Look, MusicSource, Profile, Scene, Settings, ShowCatalog, Sound, Stage, Status } from '../types';
 import { api, socketUrl } from './api';
 
-export type Tab = 'fixtures' | 'live' | 'scenes' | 'settings';
+export type Tab = 'show' | 'lights' | 'settings';
 export type Tool = 'view' | 'place';
 export type Connection = 'connecting' | 'online' | 'offline';
 export type FixtureRoute =
@@ -11,7 +11,14 @@ export type FixtureRoute =
   | { name: 'add'; detected?: DetectedDevice }
   | { name: 'detect'; scan: boolean }
   | { name: 'edit'; id: string };
-export type SceneRoute = { name: 'list' } | { name: 'edit'; id: string };
+/** Pages of the evening screen. A sound without id is a new one. */
+export type ShowRoute =
+  | { name: 'home' }
+  | { name: 'auto' } | { name: 'spotify' }
+  | { name: 'newScene' }
+  | { name: 'scene'; id: string }
+  | { name: 'sound'; id: string | null };
+export type StageMode = 'card' | 'full' | 'hidden';
 
 interface AppState {
   connection: Connection;
@@ -20,18 +27,26 @@ interface AppState {
   fixtures: Fixture[];
   scenes: Scene[];
   profiles: Profile[];
+  sounds: Sound[];
   stage: Stage | null;
   settings: Settings;
+  showCatalog: ShowCatalog | null;
   status: Status | null;
   selection: string[];
   tab: Tab;
   tool: Tool;
   fixtureRoute: FixtureRoute;
-  sceneRoute: SceneRoute;
+  showRoute: ShowRoute;
+  stageMode: StageMode;
+  /** Where the Mac listens to the music. */
+  musicSource: MusicSource;
   set: (partial: Partial<AppState>) => void;
+  /** Opens a page of the evening screen, from anywhere. */
+  openShow: (route: ShowRoute) => void;
   select: (ids: string[]) => void;
   localFixture: (f: Fixture) => void;
   localScene: (s: Scene) => void;
+  localSound: (s: Sound) => void;
 }
 
 export const useApp = create<AppState>((set) => ({
@@ -41,21 +56,28 @@ export const useApp = create<AppState>((set) => ({
   fixtures: [],
   scenes: [],
   profiles: [],
+  sounds: [],
   stage: null,
   settings: { artnetTarget: '', universe: 0 },
+  showCatalog: null,
   status: null,
   selection: [],
-  tab: 'fixtures',
+  tab: 'show',
   tool: 'view',
   fixtureRoute: { name: 'list' },
-  sceneRoute: { name: 'list' },
+  showRoute: { name: 'home' },
+  stageMode: 'card',
+  musicSource: 'spotify',
   set: (partial) => set(partial),
+  openShow: (showRoute) => set((s) => ({ tab: 'show', showRoute, stageMode: s.stageMode === 'full' ? 'card' : s.stageMode })),
   select: (ids) => set({ selection: ids }),
   localFixture: (f) => set((s) => ({ fixtures: upsert(s.fixtures, [f], byAddress) })),
   localScene: (scene) => set((s) => ({ scenes: upsert(s.scenes, [scene], byName) })),
+  localSound: (sound) => set((s) => ({ sounds: upsert(s.sounds, [sound], byCreation) })),
 }));
 
 const byAddress = (a: Fixture, b: Fixture) => a.address - b.address || a.id.localeCompare(b.id);
+const byCreation = (a: Sound, b: Sound) => a.createdAt - b.createdAt || a.id.localeCompare(b.id);
 const byName = (a: Scene, b: Scene) => a.name.localeCompare(b.name);
 
 function upsert<T extends { id: string }>(list: T[], items: T[], compare: (a: T, b: T) => number): T[] {
@@ -78,8 +100,8 @@ let previewTimer: ReturnType<typeof setTimeout> | null = null;
 export async function reloadAll() {
   const data = await api.bootstrap();
   useApp.setState({
-    fixtures: data.fixtures, scenes: data.scenes, profiles: data.profiles,
-    stage: data.stage, settings: data.settings, loaded: true, error: null,
+    fixtures: data.fixtures, scenes: data.scenes, profiles: data.profiles, sounds: data.sounds ?? [],
+    stage: data.stage, settings: data.settings, showCatalog: data.show ?? null, loaded: true, error: null,
   });
 }
 
@@ -147,6 +169,14 @@ function handleMessage(m: any) {
         return { scenes: list };
       });
       break;
+    case 'sounds':
+      useApp.setState((s) => {
+        let list = s.sounds;
+        if (m.upsert) list = upsert(list, m.upsert, byCreation);
+        if (m.delete) list = list.filter((x) => !m.delete.includes(x.id));
+        return { sounds: list };
+      });
+      break;
     case 'profiles':
       useApp.setState({ profiles: m.profiles });
       break;
@@ -189,7 +219,15 @@ export const control = {
   master: (value: number) => send({ type: 'master', value }),
   blackout: (on: boolean) => send({ type: 'blackout', on }),
   play: (id: string, step = 0) => send({ type: 'play', id, step }),
+  /** Plays a sound from its beginning, even when it is the one playing. */
+  sound: (id: string) => send({ type: 'sound', id }),
+  stopSound: () => send({ type: 'sound', id: '' }),
   stop: () => send({ type: 'stop' }),
+  followMusic: (on: boolean, source: MusicSource) => send({ type: 'music', on, source }),
+  /** Starts the automatic show: lights composed live from the style and the beat of the music. */
+  autoShow: (on: boolean, source: MusicSource) => send({ type: 'auto', on, source }),
+  /** Forces a style of the automatic show; '' follows the track again. */
+  autoStyle: (id: string) => send({ type: 'autoStyle', id }),
   preview(look: Look | null) {
     pendingPreview = look;
     if (previewTimer) return;

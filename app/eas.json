@@ -1,0 +1,21 @@
+{
+  "cli": {
+    "version": ">=20.0.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "production": {
+      "autoIncrement": true,
+      "node": "24.20.0"
+    }
+  },
+  "submit": {
+    "production": {
+      "ios": {
+        "appName": "Lumières DMX",
+        "language": "fr-FR",
+        "ascAppId": "6851747427"
+      }
+    }
+  }
+}

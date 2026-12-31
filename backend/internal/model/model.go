@@ -104,6 +104,23 @@ type Fixture struct {
 	Channels  []Channel `json:"channels" bson:"channels"`
 	BeamAngle float64   `json:"beamAngle" bson:"beamAngle"`
 	Placement Placement `json:"placement" bson:"placement"`
+	// Fog tunes what the hold-to-fire button sends. Nil means full output and fan.
+	Fog *FogSettings `json:"fog,omitempty" bson:"fog,omitempty"`
+}
+
+// FogSettings are percentages, like in the menus of the machines.
+type FogSettings struct {
+	Heavy  bool `json:"heavy" bson:"heavy"` // low-lying fog: its own button, and longer bursts
+	Output int  `json:"output" bson:"output"`
+	Fan    int  `json:"fan" bson:"fan"`
+}
+
+// FogButton gives the settings of the hold-to-fire button.
+func (f *Fixture) FogButton() FogSettings {
+	if f.Fog == nil {
+		return FogSettings{Output: 100, Fan: 100}
+	}
+	return *f.Fog
 }
 
 // Validate normalises a fixture and rejects values the engine cannot use.
@@ -136,6 +153,10 @@ func (f *Fixture) Validate() error {
 	if f.BeamAngle <= 0 {
 		f.BeamAngle = 25
 	}
+	if f.Fog != nil {
+		f.Fog.Output = clampInt(f.Fog.Output, 0, 100)
+		f.Fog.Fan = clampInt(f.Fog.Fan, 0, 100)
+	}
 	if f.Placement.Mount == "" {
 		f.Placement.Mount = MountTruss
 	}
@@ -163,6 +184,9 @@ type Step struct {
 	DurationMs int    `json:"durationMs" bson:"durationMs"`
 	FadeMs     int    `json:"fadeMs" bson:"fadeMs"`
 	Looks      Look   `json:"looks" bson:"looks"`
+	// Section is the part of the music this step belongs to when the scene follows
+	// the music: one of the Section* values, or empty for "any".
+	Section string `json:"section,omitempty" bson:"section,omitempty"`
 }
 
 type Scene struct {
@@ -170,7 +194,61 @@ type Scene struct {
 	Name  string `json:"name" bson:"name"`
 	Color string `json:"color" bson:"color"`
 	Loop  bool   `json:"loop" bson:"loop"`
+	// BPM is the tempo the step durations were written for. Following the music
+	// stretches them to the tempo heard. Zero keeps the durations as written.
+	BPM   int    `json:"bpm,omitempty" bson:"bpm,omitempty"`
 	Steps []Step `json:"steps" bson:"steps"`
+}
+
+// Parts of a track, as told by the audio analysis.
+const (
+	SectionCalm   = "calme"
+	SectionGroove = "groove"
+	SectionBuild  = "montee"
+	SectionDrop   = "drop"
+)
+
+// Where the music is heard from.
+const (
+	MusicSourceSpotify = "spotify" // what Spotify plays on this Mac, and nothing else
+	MusicSourceMic     = "micro"
+)
+
+// Music is what the server hears: tempo, energy and the part of the track.
+type Music struct {
+	Listening bool    `json:"listening"`
+	Error     string  `json:"error,omitempty"`
+	Source    string  `json:"source"` // MusicSource* chosen by the user
+	Device    string  `json:"device"` // name of the input actually heard
+	BPM       float64 `json:"bpm"`
+	Level     float64 `json:"level"` // overall energy, 0-1
+	Bass      float64 `json:"bass"`  // kick energy, 0-1
+	Section   string  `json:"section"`
+	Beats     int64   `json:"beats"` // counts every beat heard, to sync steps on it
+	// Character of the sound, 0-1, used to guess the style when the track is unknown.
+	Bright float64 `json:"bright"` // treble against bass: cymbals, synths, distorted guitars
+	Rough  float64 `json:"rough"`  // noisy mids: distorted guitars, shouted vocals
+	Pulse  float64 `json:"pulse"`  // how regularly a kick lands on the beat
+	// Bar is the bar within the 8-bar phrase, 1-8, 0 while unknown.
+	Bar int `json:"bar"`
+
+	// Beat grid for the automatic show; not sent to the app.
+	BeatPos     float64 `json:"-"` // beats heard so far, continuous, ahead by the light lead
+	Downbeat    int     `json:"-"` // beat number (mod 4) on which bars start
+	PhraseStart int64   `json:"-"` // beat where the current 8-bar phrase started, -1 unknown
+	BuildStart  int64   `json:"-"` // beat where the build-up started, -1 when not in one
+	DropBeat    int64   `json:"-"` // beat the next drop is expected on, -1 when none
+	Kicks       int64   `json:"-"` // hits heard so far, per instrument
+	Snares      int64   `json:"-"`
+	Hats        int64   `json:"-"`
+	// Pattern tells, for the kick, the snare and the hats, how often each
+	// sixteenth of the bar is hit (0-1), so the show can fire on the grid itself.
+	Pattern [3][16]float64 `json:"-"`
+	// BassGap is how far, in dB, the bass of the last 8 s sits below the strongest
+	// bass of the track: a big drop comes after a long gap.
+	BassGap float64 `json:"-"`
+	// Slams counts the kicks that brought the full bass back after such a gap.
+	Slams int64 `json:"-"`
 }
 
 // MinStepMs is the shortest step the engine plays.
@@ -193,7 +271,13 @@ func (s *Scene) Validate() error {
 		if st.Looks == nil {
 			st.Looks = Look{}
 		}
+		switch st.Section {
+		case "", SectionCalm, SectionGroove, SectionBuild, SectionDrop:
+		default:
+			st.Section = ""
+		}
 	}
+	s.BPM = clampInt(s.BPM, 0, 300)
 	return nil
 }
 
@@ -220,10 +304,10 @@ type Stage struct {
 
 func DefaultStage() Stage {
 	return Stage{
-		RoomWidth: 14, RoomLength: 22, RoomHeight: 6,
-		StageWidth: 10, StageDepth: 5, StageHeight: 0.8,
-		HouseLights: 0.12,
-		Truss:       Truss{X: 0, Z: 2.2, Height: 3, Width: 3},
+		RoomWidth: 14, RoomLength: 22, RoomHeight: 4.4,
+		StageWidth: 7, StageDepth: 4, StageHeight: 0.9,
+		HouseLights: 0,
+		Truss:       Truss{X: 0, Z: 2.6, Height: 2.4, Width: 3},
 	}
 }
 
@@ -232,6 +316,87 @@ func DefaultStage() Stage {
 type Settings struct {
 	ArtnetTarget string `json:"artnetTarget" bson:"artnetTarget"`
 	Universe     int    `json:"universe" bson:"universe"`
+	// Ambiances keeps the user's retouches of the automatic show, by style.
+	Ambiances map[string]Ambiance `json:"ambiances,omitempty" bson:"ambiances,omitempty"`
+	// LeadMs sends the lights that much ahead of the beat heard, to make up for
+	// the trip to the fixtures; nil means the default. A Bluetooth speaker plays
+	// late: the lead then goes negative.
+	LeadMs *int `json:"leadMs,omitempty" bson:"leadMs,omitempty"`
+}
+
+// Sound is a shortcut of the sound board. Its files live next to the show file on
+// the server, not in MongoDB.
+type Sound struct {
+	ID         string  `json:"id" bson:"_id"`
+	Name       string  `json:"name" bson:"name"`
+	Icon       string  `json:"icon" bson:"icon"`   // name of a built-in icon
+	Image      string  `json:"image" bson:"image"` // file of the user's own icon, replaces Icon when set
+	Color      string  `json:"color" bson:"color"`
+	Volume     float64 `json:"volume" bson:"volume"` // 0-1
+	File       string  `json:"file" bson:"file"`
+	FileName   string  `json:"fileName" bson:"fileName"`     // as the user named it
+	DurationMs int     `json:"durationMs" bson:"durationMs"` // without the silence at the end
+	CreatedAt  int64   `json:"createdAt" bson:"createdAt"`   // ms, orders the board
+}
+
+func (s *Sound) Validate() error {
+	s.Name = strings.TrimSpace(s.Name)
+	if s.Name == "" {
+		return errors.New("le texte du son est obligatoire")
+	}
+	if s.File == "" {
+		return errors.New("choisis le fichier audio du son")
+	}
+	s.Volume = max(0, min(1, s.Volume))
+	return nil
+}
+
+// Styles of music the automatic show knows.
+const (
+	StyleTechno  = "techno"
+	StyleHouse   = "house"
+	StyleRap     = "rap"
+	StyleRock    = "rock"
+	StyleMetal   = "metal"
+	StylePop     = "pop"
+	StyleVariete = "variete"
+)
+
+// Ambiance is what the user can retouch in the look of a style.
+type Ambiance struct {
+	Colors    []string `json:"colors" bson:"colors"`       // palette names, see show.Colors
+	Intensity float64  `json:"intensity" bson:"intensity"` // 0-1
+	Strobe    float64  `json:"strobe" bson:"strobe"`       // 0-1: how much the strobes fire
+	Laser     float64  `json:"laser" bson:"laser"`         // 0-1: 0 keeps the laser off
+	Speed     float64  `json:"speed" bson:"speed"`         // 0.5-2: how fast colours and motifs change
+	// DropBlackout darkens everything for about half a second before a big drop,
+	// so that it hits harder. Nil means the style's default.
+	DropBlackout *bool `json:"dropBlackout,omitempty" bson:"dropBlackout,omitempty"`
+}
+
+// NowPlaying is the track played on the Mac, as told by Spotify, with what the
+// public music databases say about it.
+type NowPlaying struct {
+	App      string   `json:"app"`
+	Title    string   `json:"title"`
+	Artist   string   `json:"artist"`
+	Album    string   `json:"album"`
+	Playing  bool     `json:"playing"`
+	Looking  bool     `json:"looking"` // the genre is being looked up
+	Genres   []string `json:"genres"`
+	BPM      float64  `json:"bpm"` // published tempo, 0 when unknown
+	ID       string   `json:"id"`
+	Position float64  `json:"position"` // seconds into the track
+	Duration float64  `json:"duration"` // seconds
+	Artwork  string   `json:"artwork"`  // address of the cover, "" when unknown
+	Lyrics   bool     `json:"lyrics"`   // time-synced lyrics were found: the structure is known ahead
+}
+
+// LyricLine is a sung line, as dated by a time-synced lyrics database. Only its
+// timing and repetitions are used, to know the structure of the track ahead.
+type LyricLine struct {
+	T    float64 // seconds into the track
+	Text string  // empty for an instrumental mark
 }
 
 func clampInt(v, lo, hi int) int {

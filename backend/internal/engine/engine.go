@@ -9,10 +9,12 @@ package engine
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
 	"lumieres/backend/internal/model"
+	"lumieres/backend/internal/show"
 )
 
 const (
@@ -24,6 +26,12 @@ const (
 	// fogHoldTTL is how long a live fog value lasts without being refreshed, so a
 	// client losing its connection while holding the button cannot leave the machine firing.
 	fogHoldTTL = 1500 * time.Millisecond
+	// fogMaxHold is the longest burst of one press. Past it the machine stays off
+	// until the client has been silent for fogHoldTTL: a button stuck on a tablet
+	// keeps refreshing its value and must not fill the room.
+	fogMaxHold = 5 * time.Second
+	// heavyFogMaxHold is longer: low-lying fog is held under a whole entrance or a slow dance.
+	heavyFogMaxHold = time.Minute
 )
 
 // Frame is one DMX universe.
@@ -64,7 +72,15 @@ type Status struct {
 	Playback *PlaybackStatus `json:"playback"`
 	LiveIDs  []string        `json:"liveIds"`
 	Preview  bool            `json:"preview"`
+	// FollowMusic tells that scenes are driven by what the microphone hears.
+	FollowMusic bool         `json:"followMusic"`
+	Music       *model.Music `json:"music,omitempty"`
+	// AutoShow tells that the lights are composed live from the music.
+	AutoShow bool `json:"autoShow"`
 }
+
+// MusicSource tells what the server hears.
+type MusicSource func() model.Music
 
 type Engine struct {
 	mu        sync.Mutex
@@ -75,11 +91,24 @@ type Engine struct {
 	blackout  bool
 	live      map[string]map[string]int
 	fogExpiry map[string]time.Time
+	fogBursts map[string]fogBurst
 	preview   model.Look
 	play      *playback
 	fadeStart time.Time
 	fadeDur   time.Duration
 	frame     Frame
+
+	music     MusicSource
+	follow    bool
+	heard     model.Music
+	group     string  // section of the scene being played while following the music
+	lastBeats int64   // beat counter seen at the last tick
+	gain      float64 // intensity given by the music, smoothed
+
+	auto    *show.Show
+	autoOn  bool
+	autoFxs []model.Fixture
+	cues    func() show.Cues
 }
 
 func New() *Engine {
@@ -89,6 +118,73 @@ func New() *Engine {
 		master:    1,
 		live:      map[string]map[string]int{},
 		fogExpiry: map[string]time.Time{},
+		fogBursts: map[string]fogBurst{},
+		gain:      1,
+		auto:      show.New(),
+	}
+}
+
+// SetAutoShow hands the fixtures over to the automatic show, or takes them back.
+// Starting it stops the running scene.
+func (e *Engine) SetAutoShow(on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if on == e.autoOn {
+		return
+	}
+	e.autoOn = on
+	if on {
+		e.play = nil
+		e.preview = nil
+	}
+	e.startFade(600)
+}
+
+// SetCueSource plugs in what is known ahead about the track playing.
+func (e *Engine) SetCueSource(src func() show.Cues) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.cues = src
+}
+
+// AutoNext tells what the automatic show expects next.
+func (e *Engine) AutoNext() show.Upcoming {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.auto.Next()
+}
+
+// SetAutoStyle sets the style of the automatic show and its ambiance.
+func (e *Engine) SetAutoStyle(style string, amb model.Ambiance) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.auto.Style() != style {
+		e.startFade(800) // a new style eases in
+	}
+	e.auto.SetStyle(style, amb)
+}
+
+// SetMusicSource plugs the audio analysis in.
+func (e *Engine) SetMusicSource(src MusicSource) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.music = src
+}
+
+// SetFollowMusic makes the playing scene follow the music: its steps are played on
+// the beat, the part of the scene matches the part of the track, and the energy of
+// the music sets the intensity.
+func (e *Engine) SetFollowMusic(on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.follow = on
+	e.group = ""
+	e.gain = 1
+	if !on {
+		e.heard = model.Music{}
+		if e.play != nil {
+			e.play.stepStart = e.clock()
+		}
 	}
 }
 
@@ -102,6 +198,7 @@ func (e *Engine) SetFixtures(fixtures []model.Fixture) {
 		previous[s.fx.ID] = s
 	}
 	e.fixtures = e.fixtures[:0:0]
+	e.autoFxs = append([]model.Fixture(nil), fixtures...)
 	for _, f := range fixtures {
 		s := newFixtureState(f)
 		if p, ok := previous[f.ID]; ok && len(p.cur) == len(s.cur) {
@@ -171,7 +268,9 @@ func (e *Engine) Play(id string, step int) error {
 	e.fogExpiry = map[string]time.Time{}
 	e.preview = nil
 	e.startFade(scene.Steps[step].FadeMs)
+	e.autoOn = false
 	e.play = &playback{scene: scene, step: step, stepStart: e.clock()}
+	e.group = "" // following the music: picks the section heard at the next tick
 	return nil
 }
 
@@ -191,12 +290,16 @@ func (e *Engine) Live(ids []string, values map[string]int) {
 	defer e.mu.Unlock()
 	now := e.clock()
 	for _, id := range ids {
+		fog := e.allowFog(id, values, now)
 		m := e.live[id]
 		if m == nil {
 			m = map[string]int{}
 			e.live[id] = m
 		}
 		for k, v := range values {
+			if k == model.ChFog && !fog {
+				v = 0
+			}
 			m[k] = clampByte(v)
 			if k == model.ChFog {
 				e.fogExpiry[id] = now.Add(fogHoldTTL)
@@ -227,6 +330,7 @@ func (e *Engine) Preview(look model.Look) {
 	defer e.mu.Unlock()
 	if look != nil && e.preview == nil {
 		e.play = nil
+		e.autoOn = false
 		e.live = map[string]map[string]int{}
 		e.fogExpiry = map[string]time.Time{}
 	}
@@ -258,7 +362,12 @@ func (e *Engine) SetBlackout(on bool) {
 func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	st := Status{Master: e.master, Blackout: e.blackout, Preview: e.preview != nil, LiveIDs: make([]string, 0, len(e.live))}
+	st := Status{Master: e.master, Blackout: e.blackout, Preview: e.preview != nil, LiveIDs: make([]string, 0, len(e.live)),
+		FollowMusic: e.follow, AutoShow: e.autoOn}
+	if e.follow {
+		heard := e.heard
+		st.Music = &heard
+	}
 	for id, values := range e.live {
 		if len(values) > 0 {
 			st.LiveIDs = append(st.LiveIDs, id)
@@ -283,13 +392,33 @@ func (e *Engine) Tick() Frame {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.clock()
-	e.advance(now)
+	following := e.follow && e.music != nil
+	if following {
+		e.heard = e.music()
+		following = e.heard.Listening && e.heard.Error == ""
+	}
+	if following && e.play != nil && e.preview == nil {
+		e.advanceWithMusic(now)
+	} else {
+		e.advance(now)
+	}
+	e.updateGain(following)
 	e.expireFog(now)
 
 	var look model.Look
 	switch {
 	case e.preview != nil:
 		look = e.preview
+	case e.autoOn:
+		heard := e.heard
+		if !following {
+			heard = model.Music{} // nothing heard: the show keeps its own time
+		}
+		var cues show.Cues
+		if e.cues != nil && following {
+			cues = e.cues()
+		}
+		look = e.auto.Look(e.autoFxs, heard, cues, now)
 	case e.play != nil:
 		look = e.play.scene.Steps[e.play.step].Looks
 	}
@@ -316,7 +445,8 @@ func (e *Engine) Tick() Frame {
 			s.cur[i] = s.from[i] + (s.target[i]-s.from[i])*t
 		}
 		s.applyValues(e.live[s.fx.ID], s.cur)
-		s.write(&frame, e.master, e.blackout)
+		s.tuneFog(e.live[s.fx.ID][model.ChFog])
+		s.write(&frame, e.master*e.gain, e.blackout)
 	}
 	e.frame = frame
 	return frame
@@ -360,6 +490,125 @@ func (e *Engine) advance(now time.Time) {
 	}
 }
 
+// advanceWithMusic plays the steps of the section the music is in. Steps about one
+// beat long move on each beat heard; the others keep their length, stretched to the
+// tempo of the track. A section that runs out of steps starts over.
+func (e *Engine) advanceWithMusic(now time.Time) {
+	p := e.play
+	steps := p.scene.Steps
+	newBeat := e.heard.Beats != e.lastBeats
+	e.lastBeats = e.heard.Beats
+
+	want := sectionToPlay(p.scene, e.heard.Section)
+	if want != e.group || !inSection(steps[p.step], want) {
+		e.group = want
+		first := nextInSection(steps, -1, want)
+		p.step, p.stepStart, p.finished = first, now, false
+		e.fadeFrom(now, steps[first].FadeMs)
+		return
+	}
+
+	scale := 1.0
+	beat := 0.0 // ms
+	if e.heard.BPM > 0 {
+		beat = 60000 / e.heard.BPM
+		if p.scene.BPM > 0 {
+			scale = float64(p.scene.BPM) / e.heard.BPM
+		}
+	}
+	for range len(steps) {
+		length := float64(steps[p.step].DurationMs) * scale
+		d := time.Duration(length * float64(time.Millisecond))
+		onBeat := beat > 0 && math.Abs(length-beat) < 0.15*beat
+		switch {
+		case onBeat && newBeat:
+			newBeat = false
+			p.stepStart = now
+		case onBeat && now.Sub(p.stepStart) >= 2*d: // a beat was missed: do not freeze
+			p.stepStart = now
+		case !onBeat && now.Sub(p.stepStart) >= d:
+			p.stepStart = p.stepStart.Add(d)
+		default:
+			return
+		}
+		p.step = nextInSection(steps, p.step, want)
+		e.fadeFrom(p.stepStart, steps[p.step].FadeMs)
+	}
+}
+
+// updateGain turns the energy of the music into intensity: a quiet intro stays
+// soft, the drop goes all out.
+func (e *Engine) updateGain(following bool) {
+	target := 1.0
+	if following && !e.autoOn { // the automatic show sets its own intensity
+		switch e.heard.Section {
+		case model.SectionDrop:
+			target = 1
+		case model.SectionCalm:
+			target = 0.25 + 0.5*e.heard.Level
+		default:
+			target = 0.45 + 0.55*e.heard.Level
+		}
+	}
+	e.gain += (target - e.gain) * 0.12
+}
+
+// sectionToPlay picks the steps of the scene matching the section heard. A scene
+// without such steps falls back to its groove, then to all its steps.
+func sectionToPlay(scene model.Scene, heard string) string {
+	has := func(section string) bool {
+		for _, st := range scene.Steps {
+			if st.Section == section {
+				return true
+			}
+		}
+		return false
+	}
+	if heard != "" && has(heard) {
+		return heard
+	}
+	if has(model.SectionGroove) {
+		return model.SectionGroove
+	}
+	return ""
+}
+
+func inSection(st model.Step, section string) bool { return section == "" || st.Section == section }
+
+func nextInSection(steps []model.Step, from int, section string) int {
+	for i := 1; i <= len(steps); i++ {
+		j := (from + i + len(steps)) % len(steps)
+		if inSection(steps[j], section) {
+			return j
+		}
+	}
+	return 0
+}
+
+// fogBurst is a run of fog values refreshed without a pause.
+type fogBurst struct{ start, last time.Time }
+
+// allowFog tells whether the machine may still fire. Releasing the button does not
+// start a new burst by itself: only a silence does, since a stuck button never pauses.
+func (e *Engine) allowFog(id string, values map[string]int, now time.Time) bool {
+	if values[model.ChFog] <= 0 {
+		return true
+	}
+	b, ok := e.fogBursts[id]
+	if !ok || now.Sub(b.last) > fogHoldTTL {
+		b.start = now
+	}
+	b.last = now
+	e.fogBursts[id] = b
+	limit := fogMaxHold
+	for _, s := range e.fixtures {
+		if s.fx.ID == id && s.fx.FogButton().Heavy {
+			limit = heavyFogMaxHold
+		}
+	}
+	return now.Sub(b.start) < limit
+}
+
 func (e *Engine) expireFog(now time.Time) {
 	for id, until := range e.fogExpiry {
 		if now.After(until) {
@@ -395,6 +644,21 @@ func (s *fixtureState) computeTarget(look map[string]int) {
 func (s *fixtureState) muteFog() {
 	for _, i := range s.byType[model.ChFog] {
 		s.target[i] = 0
+	}
+}
+
+// tuneFog applies the machine's own settings while its button is held. The fan only
+// follows the button: it stops with it.
+func (s *fixtureState) tuneFog(held int) {
+	if held <= 0 {
+		return
+	}
+	set := s.fx.FogButton()
+	for _, i := range s.byType[model.ChFog] {
+		s.cur[i] = float64(held*set.Output) / 100
+	}
+	for _, i := range s.byType[model.ChFan] {
+		s.cur[i] = 255 * float64(set.Fan) / 100
 	}
 }
 

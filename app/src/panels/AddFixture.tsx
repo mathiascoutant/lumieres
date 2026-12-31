@@ -2,7 +2,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Haptics from 'expo-haptics';
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View,
+  ActivityIndicator, Modal, Pressable, StyleSheet, Text, View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -14,7 +14,7 @@ import { useApp } from '../lib/store';
 import { placementForNew } from '../stage/geometry';
 import { colors, radius, space, type } from '../theme';
 import { BarcodeResult, CatalogDetails, CatalogEntry, Category, Channel, DetectedDevice, Fixture, Placement, Profile } from '../types';
-import { Button, Chip, Field, Icon, IconButton, Notice, Section, Stepper } from '../ui';
+import { Button, Chip, Field, Icon, Notice, Page, PageHeader, Row, Section, Stepper } from '../ui';
 import { ChannelListEditor } from './ChannelListEditor';
 
 const ORIENTATIONS = ['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right'] as const;
@@ -81,15 +81,6 @@ export function AddFixture({ onClose, detected }: { onClose: () => void; detecte
       onManual={() => setStep({ name: 'manual' })}
       onGeneric={(profile) => setStep({ name: 'configure', draft: draftFromProfile(profile) })}
     />
-  );
-}
-
-function PanelHeader({ title, onBack }: { title: string; onBack: () => void }) {
-  return (
-    <View style={styles.header}>
-      <IconButton icon="arrow-left" label="Retour" onPress={onBack} />
-      <Text numberOfLines={1} style={[type.title, { flex: 1 }]}>{title}</Text>
-    </View>
   );
 }
 
@@ -178,8 +169,8 @@ function FindProduct({
   const close = results?.filter((r) => !r.exact) ?? [];
 
   return (
-    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-      <PanelHeader title="Ajouter un appareil" onBack={onClose} />
+    <Page form>
+      <PageHeader title="Ajouter un appareil" onBack={onClose} />
 
       {detected ? (
         <Notice icon="access-point">
@@ -190,7 +181,10 @@ function FindProduct({
       ) : null}
       {opening && detected ? <ActivityIndicator color={colors.accent} /> : null}
 
-      <Button kind="primary" icon="barcode-scan" label="Scanner le code-barres" onPress={() => setScanOpen(true)} />
+      <View style={styles.ways}>
+        {detected ? null : <Way icon="access-point" title="Détecter" text="Sur le câble DMX" onPress={() => useApp.getState().set({ fixtureRoute: { name: 'detect', scan: true } })} />}
+        <Way icon="barcode-scan" title="Scanner" text="Le code-barres" onPress={() => setScanOpen(true)} />
+      </View>
 
       {scannedCode && scan && (
         scan.matches.length > 0 ? (
@@ -221,12 +215,7 @@ function FindProduct({
       {generic.length > 0 ? (
         <Section title="Modèles génériques">
           {generic.map((p) => (
-            <Pressable key={p.id} accessibilityRole="button" accessibilityLabel={p.name} onPress={() => onGeneric(p)}
-              style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.surface3 }]}>
-              <Icon name={categoryIcons[p.category]} color={colors.textDim} />
-              <Text style={[type.body, { flex: 1 }]}>{p.name}</Text>
-              <Icon name="chevron-right" />
-            </Pressable>
+            <Row key={p.id} icon={categoryIcons[p.category]} title={p.name} onPress={() => onGeneric(p)} />
           ))}
         </Section>
       ) : null}
@@ -252,16 +241,25 @@ function FindProduct({
       </View>
 
       <BarcodeScanner visible={scanOpen} onClose={() => setScanOpen(false)} onCode={onScanned} />
-    </ScrollView>
+    </Page>
   );
 }
 
 function ResultRow({ entry, onPress, loading }: { entry: CatalogEntry; onPress: () => void; loading: boolean }) {
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={entry.name} disabled={loading} onPress={onPress}
-      style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.surface3 }]}>
-      <Text style={[type.body, { flex: 1 }]}>{entry.name}</Text>
-      {loading ? <ActivityIndicator size="small" color={colors.accent} /> : <Icon name="chevron-right" />}
+    <Row title={entry.name} disabled={loading} onPress={onPress} right={loading ? <ActivityIndicator size="small" color={colors.accent} /> : undefined} />
+  );
+}
+
+/** One of the quick ways to find a fixture. */
+function Way({ icon, title, text, onPress }: { icon: string; title: string; text: string; onPress: () => void }) {
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={`${title}, ${text}`} onPress={onPress} style={({ pressed }) => [styles.way, pressed && { opacity: 0.75 }]}>
+      <Icon name={icon} size={28} color={colors.text} />
+      <View>
+        <Text style={type.strong}>{title}</Text>
+        <Text style={type.caption}>{text}</Text>
+      </View>
     </Pressable>
   );
 }
@@ -318,18 +316,13 @@ function ManualChoice({ onBack, onChoose }: { onBack: () => void; onChoose: (d: 
   const profiles = useApp((s) => s.profiles);
   const choose = (p: Profile) => onChoose(draftFromProfile(p));
   return (
-    <ScrollView contentContainerStyle={styles.content}>
-      <PanelHeader title="Créer d'après la notice" onBack={onBack} />
+    <Page form>
+      <PageHeader title="Créer d'après la notice" onBack={onBack} />
       <Notice>Choisis le modèle le plus proche : tu ajusteras ensuite les canaux pour coller au tableau DMX de la notice.</Notice>
       {profiles.map((p) => (
-        <Pressable key={p.id} accessibilityRole="button" accessibilityLabel={p.name} onPress={() => choose(p)}
-          style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.surface3 }]}>
-          <Icon name={categoryIcons[p.category]} color={colors.accent} />
-          <Text style={[type.body, { flex: 1 }]}>{p.name}</Text>
-          <Icon name="chevron-right" />
-        </Pressable>
+        <Row key={p.id} icon={categoryIcons[p.category]} title={p.name} onPress={() => choose(p)} />
       ))}
-    </ScrollView>
+    </Page>
   );
 }
 
@@ -393,8 +386,8 @@ function Configure({ draft, detected, onBack, onDone }: { draft: Draft; detected
   };
 
   return (
-    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-      <PanelHeader title={draft.name} onBack={onBack} />
+    <Page form>
+      <PageHeader title={draft.name} onBack={onBack} />
 
       <View style={styles.identity}>
         <Icon name={categoryIcons[draft.category]} size={22} color={colors.accent} />
@@ -476,17 +469,13 @@ function Configure({ draft, detected, onBack, onDone }: { draft: Draft; detected
 
       <Button kind="primary" icon="plus" label={quantity > 1 ? `Ajouter les ${quantity} appareils` : "Ajouter l'appareil"}
         onPress={add} loading={saving} disabled={beyond || !name.trim() || channels.length === 0} />
-    </ScrollView>
+    </Page>
   );
 }
 
 const styles = StyleSheet.create({
-  content: { padding: space.lg, gap: space.lg , width: '100%', maxWidth: 720, alignSelf: 'center' },
-  header: { flexDirection: 'row', alignItems: 'center', gap: space.xs, marginLeft: -space.md },
-  row: {
-    minHeight: 48, backgroundColor: colors.surface2, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: space.sm,
-    flexDirection: 'row', alignItems: 'center', gap: space.md,
-  },
+  ways: { flexDirection: 'row', gap: space.md },
+  way: { flex: 1, minHeight: 116, borderRadius: radius.lg, padding: space.lg, justifyContent: 'space-between', backgroundColor: colors.surface2 },
   manual: { alignItems: 'center', gap: space.sm, paddingTop: space.sm },
   identity: { flexDirection: 'row', alignItems: 'center', gap: space.sm, flexWrap: 'wrap' },
   wrap: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm },

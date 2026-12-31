@@ -4,9 +4,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Animated, GestureResponderEvent, LayoutChangeEvent, PanResponder, PixelRatio, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { api } from '../lib/api';
+import { useLayout } from '../lib/layout';
 import { dmxFrame, useApp } from '../lib/store';
 import { colors, radius, space, touch } from '../theme';
-import { Icon } from '../ui';
+import { Icon, IconButton } from '../ui';
 import { StageRenderer, ViewPreset } from './StageRenderer';
 
 const VIEWS: { key: ViewPreset; label: string; icon: string }[] = [
@@ -36,11 +37,10 @@ type Gesture =
   | { kind: 'drag'; id: string }
   | { kind: 'pinch'; dist: number; cx: number; cy: number };
 
-export interface StageInsets { top: number; left: number; right: number; bottom: number }
-const NO_INSETS: StageInsets = { top: 0, left: 0, right: 0, bottom: 0 };
+const NOTHING: string[] = [];
 
 /** The 3D view: everything shown comes from the DMX values actually sent out. */
-export function StageView({ insets = NO_INSETS }: { insets?: StageInsets }) {
+export function StageView() {
   const rendererRef = useRef<StageRenderer | null>(null);
   const raf = useRef<number | null>(null);
   const idle = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -56,14 +56,19 @@ export function StageView({ insets = NO_INSETS }: { insets?: StageInsets }) {
   const [activeView, setActiveView] = useState<ViewPreset>('front');
 
   const tool = useApp((s) => s.tool);
-  const selection = useApp((s) => s.selection);
+  // Marks belong to the screens that set lights up, not to the show itself.
+  const marking = useApp((s) => s.tab === 'lights' || s.stageMode === 'full' || (s.tab === 'show' && s.showRoute.name === 'scene'));
+  const chosen = useApp((s) => s.selection);
+  const selection = marking ? chosen : NOTHING;
   const fixtures = useApp((s) => s.fixtures);
   const stage = useApp((s) => s.stage);
   const selected = fixtures.find((f) => f.id === selection[0]);
 
-  const insetsRef = useRef(insets);
-  insetsRef.current = insets;
-  useEffect(() => { rendererRef.current?.setInsets(insets); }, [insets.top, insets.left, insets.right, insets.bottom]);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+
+  const full = useApp((s) => s.stageMode === 'full');
+  const { beside } = useLayout();
   useEffect(() => { if (stage) rendererRef.current?.setStage(stage); }, [stage]);
   useEffect(() => { rendererRef.current?.setFixtures(fixtures); }, [fixtures]);
   useEffect(() => { rendererRef.current?.setSelection(selection); }, [selection]);
@@ -92,17 +97,16 @@ export function StageView({ insets = NO_INSETS }: { insets?: StageInsets }) {
     const renderer = new StageRenderer(gl);
     rendererRef.current = renderer;
     renderer.setSize(layout.current.w, layout.current.h);
-    renderer.setInsets(insetsRef.current);
     const state = useApp.getState();
     if (state.stage) renderer.setStage(state.stage);
     renderer.setFixtures(state.fixtures);
-    renderer.setSelection(state.selection);
+    renderer.setSelection(selectionRef.current);
     if (view) renderer.restoreView(view);
 
     const loop = (time: number) => {
       const started = Date.now();
       renderer.render(time, dmxFrame);
-      const id = useApp.getState().selection[0];
+      const id = selectionRef.current[0];
       const at = id ? renderer.screenOf(id) : null;
       if (at?.visible) labelPos.setValue({ x: at.x, y: at.y });
       else labelPos.setValue({ x: -200, y: -200 });
@@ -246,28 +250,40 @@ export function StageView({ insets = NO_INSETS }: { insets?: StageInsets }) {
         </Animated.View>
       ) : null}
 
-      <View style={[styles.views, { top: insets.top + space.sm, right: insets.right + space.md }]} pointerEvents="box-none">
-        {VIEWS.map((v) => (
-          <Pressable key={v.key} accessibilityRole="button" accessibilityLabel={`Vue ${v.label}`} accessibilityState={{ selected: activeView === v.key }}
-            onPress={() => setView(v.key)} style={[styles.viewButton, activeView === v.key && styles.viewActive]}>
-            <Text style={[styles.viewText, activeView === v.key && { color: colors.text }]}>{v.label}</Text>
-          </Pressable>
-        ))}
-      </View>
-
-      <Pressable accessibilityRole="button" accessibilityLabel="Déplacer les appareils" accessibilityState={{ selected: tool === 'place' }}
-        onPress={toggleTool} style={[styles.place, { bottom: insets.bottom + space.md, right: insets.right + space.md }, tool === 'place' && styles.placeOn]}>
-        <Icon name="cursor-move" size={18} color={tool === 'place' ? colors.onAccent : colors.text} />
-        <Text style={{ color: tool === 'place' ? colors.onAccent : colors.text, fontSize: 13, fontWeight: '600' }}>
-          {tool === 'place' ? 'Placement actif' : 'Placer'}
-        </Text>
-      </Pressable>
-
-      {tool === 'place' ? (
-        <View pointerEvents="none" style={[styles.hint, { left: insets.left + space.md, bottom: insets.bottom + space.md + 8 }]}>
-          <Text style={styles.hintText}>Glisse un appareil sur le LT3, le T ou le sol</Text>
-        </View>
+      {full ? (
+        <>
+          <View style={[styles.views, { top: space.md, left: space.md }]} pointerEvents="box-none">
+            {VIEWS.map((v) => (
+              <Pressable key={v.key} accessibilityRole="button" accessibilityLabel={`Vue ${v.label}`} accessibilityState={{ selected: activeView === v.key }}
+                onPress={() => setView(v.key)} style={[styles.viewButton, activeView === v.key && styles.viewActive]}>
+                <Text style={[styles.viewText, activeView === v.key && { color: colors.text }]}>{v.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+          {tool === 'place' ? (
+            <View pointerEvents="none" style={styles.hint}>
+              <Text style={styles.hintText}>Glisse un appareil sur la barre, un T ou le sol</Text>
+            </View>
+          ) : null}
+        </>
       ) : null}
+
+      <View style={styles.corner} pointerEvents="box-none">
+        {full ? (
+          <Pressable accessibilityRole="button" accessibilityLabel="Déplacer les appareils" accessibilityState={{ selected: tool === 'place' }}
+            onPress={toggleTool} style={[styles.place, tool === 'place' && styles.placeOn]}>
+            <Icon name="cursor-move" size={20} color={tool === 'place' ? colors.onAccent : colors.text} />
+            <Text style={{ color: tool === 'place' ? colors.onAccent : colors.text, fontSize: 15, fontWeight: '600' }}>
+              {tool === 'place' ? 'Placement actif' : 'Placer'}
+            </Text>
+          </Pressable>
+        ) : null}
+        {!beside && !full ? (
+          <IconButton icon="chevron-up" label="Masquer la vue 3D" onPress={() => useApp.getState().set({ stageMode: 'hidden' })} style={styles.cornerButton} />
+        ) : null}
+        <IconButton icon={full ? 'arrow-collapse' : 'arrow-expand'} size={20} label={full ? 'Réduire la vue 3D' : 'Agrandir la vue 3D'}
+          onPress={() => useApp.getState().set({ stageMode: full ? 'card' : 'full', tool: 'view' })} style={styles.cornerButton} />
+      </View>
     </View>
   );
 }
@@ -275,24 +291,26 @@ export function StageView({ insets = NO_INSETS }: { insets?: StageInsets }) {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#050608', overflow: 'hidden' },
   label: {
-    position: 'absolute', left: 0, top: 0, marginTop: 22, marginLeft: -60, width: 120, alignItems: 'center',
+    position: 'absolute', left: 0, top: 0, marginTop: 22, marginLeft: -80, width: 160, alignItems: 'center',
   },
   labelText: {
-    color: colors.onAccent, backgroundColor: colors.accent, fontSize: 11, fontWeight: '700', paddingHorizontal: 6,
-    paddingVertical: 2, borderRadius: 4, overflow: 'hidden',
+    color: colors.onAccent, backgroundColor: colors.accent, fontSize: 12, fontWeight: '700', paddingHorizontal: 8,
+    paddingVertical: 3, borderRadius: 8, overflow: 'hidden',
   },
   views: {
     position: 'absolute', flexDirection: 'row', backgroundColor: colors.scrim,
     borderRadius: radius.pill, padding: 3,
   },
-  viewButton: { minHeight: 36, minWidth: 48, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center', borderRadius: radius.pill },
+  viewButton: { minHeight: touch, minWidth: 60, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center', borderRadius: radius.pill },
   viewActive: { backgroundColor: 'rgba(255,255,255,0.16)' },
-  viewText: { color: colors.textDim, fontSize: 13, fontWeight: '600' },
+  viewText: { color: colors.textDim, fontSize: 14, fontWeight: '600' },
   place: {
-    position: 'absolute', minHeight: touch, paddingHorizontal: space.lg,
-    borderRadius: radius.pill, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.scrim,
+    height: 48, paddingHorizontal: space.xl,
+    borderRadius: radius.pill, flexDirection: 'row', alignItems: 'center', gap: space.sm, backgroundColor: colors.scrim,
   },
   placeOn: { backgroundColor: colors.accent },
-  hint: { position: 'absolute', backgroundColor: colors.scrim, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: 6, maxWidth: '58%' },
+  corner: { position: 'absolute', bottom: space.sm, right: space.sm, flexDirection: 'row', gap: space.xs },
+  cornerButton: { backgroundColor: colors.scrim },
+  hint: { position: 'absolute', left: space.md, bottom: space.lg, backgroundColor: colors.scrim, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: space.sm, maxWidth: '56%' },
   hintText: { color: colors.text, fontSize: 13 },
 });

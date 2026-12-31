@@ -59,6 +59,13 @@ func (h *Hub) broadcastFrame(frame engine.Frame) {
 	}
 }
 
+// watched says whether a device is connected.
+func (h *Hub) watched() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.clients) > 0
+}
+
 func (h *Hub) broadcastJSON(v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -84,6 +91,7 @@ type clientMessage struct {
 	ID     string         `json:"id"`
 	Step   int            `json:"step"`
 	Look   model.Look     `json:"look"`
+	Source string         `json:"source"`
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -166,8 +174,68 @@ func (s *Server) handleMessage(m clientMessage) {
 		s.engine.Stop()
 	case "preview":
 		s.engine.Preview(m.Look)
+	case "music":
+		s.followMusic(m.On, m.Source)
+	case "sound":
+		s.pressSound(m.ID)
+		return // the player pushes the status itself
+	case "auto":
+		s.autoShow(m.On, m.Source)
+	case "autoStyle":
+		s.autoMu.Lock()
+		s.autoForced = m.ID
+		s.autoMu.Unlock()
+		s.updateAuto()
 	default:
 		return
 	}
 	s.pushStatus()
+}
+
+// followMusic listens to Spotify and hands the scene over to the music, or gives
+// it back to its own timing.
+func (s *Server) followMusic(on bool, source string) {
+	s.autoMu.Lock()
+	s.followAsked = on
+	s.autoMu.Unlock()
+	if !on {
+		s.engine.SetAutoShow(false)
+		s.playing.SetActive(false)
+		s.engine.SetFollowMusic(false)
+		s.music.Stop()
+		return
+	}
+	if err := s.music.Start(source); err != nil {
+		log.Printf("musique : %v", err)
+		s.hub.broadcastJSON(map[string]string{"type": "error", "message": err.Error()})
+		return
+	}
+	s.engine.SetFollowMusic(true)
+}
+
+// autoShow starts the automatic show: the server listens to the music, asks
+// Spotify which track plays and composes the lights from both. Without any sound
+// the show still runs, on its own tempo.
+func (s *Server) autoShow(on bool, source string) {
+	if !on {
+		s.engine.SetAutoShow(false)
+		s.playing.SetActive(false)
+		s.autoMu.Lock()
+		keep := s.followAsked
+		s.autoMu.Unlock()
+		if !keep {
+			s.engine.SetFollowMusic(false)
+			s.music.Stop()
+		}
+		return
+	}
+	if err := s.music.Start(source); err != nil {
+		log.Printf("musique : %v", err)
+		s.hub.broadcastJSON(map[string]string{"type": "error", "message": err.Error()})
+	} else {
+		s.engine.SetFollowMusic(true)
+	}
+	s.playing.SetActive(true)
+	s.engine.SetAutoShow(true)
+	s.updateAuto()
 }

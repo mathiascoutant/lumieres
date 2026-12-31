@@ -190,3 +190,67 @@ func TestPreviewNeverFiresFog(t *testing.T) {
 		t.Fatalf("the playing scene should fire the fog, got %d", f[0])
 	}
 }
+
+func TestAStuckFogButtonStopsTheMachine(t *testing.T) {
+	e, c := newTest()
+	e.SetFixtures([]model.Fixture{{ID: "fog", Address: 1, Category: model.CatFog, Channels: []model.Channel{{Key: "fog", Type: model.ChFog}}}})
+	hold := func(ms int) byte {
+		t.Helper()
+		var out byte
+		for ; ms > 0; ms -= 500 {
+			e.Live([]string{"fog"}, map[string]int{"fog": 255})
+			c.add(500)
+			out = e.Tick()[0]
+		}
+		return out
+	}
+	if got := hold(4000); got != 255 {
+		t.Fatalf("a normal press gives %d, want 255", got)
+	}
+	if got := hold(4000); got != 0 {
+		t.Fatalf("held past the limit gives %d, want 0", got)
+	}
+	// Pressing and releasing again does not wake up a machine whose button is stuck.
+	e.Live([]string{"fog"}, map[string]int{"fog": 0})
+	if got := hold(2000); got != 0 {
+		t.Fatalf("stuck button fires again after a release: %d", got)
+	}
+	c.add(int(fogHoldTTL/time.Millisecond) + 500)
+	if got := hold(1000); got != 255 {
+		t.Fatalf("a new press after a pause gives %d, want 255", got)
+	}
+}
+
+func TestTheFogButtonUsesTheSettingsOfTheMachine(t *testing.T) {
+	e, c := newTest()
+	channels := []model.Channel{{Key: "fog", Type: model.ChFog}, {Key: "fan", Type: model.ChFan}}
+	e.SetFixtures([]model.Fixture{
+		{ID: "plain", Address: 1, Category: model.CatFog, Channels: channels},
+		{ID: "heavy", Address: 3, Category: model.CatFog, Channels: channels, Fog: &model.FogSettings{Heavy: true, Output: 80, Fan: 40}},
+	})
+	hold := func(ms int) Frame {
+		var f Frame
+		for ; ms > 0; ms -= 500 {
+			e.Live([]string{"heavy", "plain"}, map[string]int{"fog": 255})
+			c.add(500)
+			f = e.Tick()
+		}
+		return f
+	}
+	if f := hold(1000); f[0] != 255 || f[1] != 255 || f[2] != 204 || f[3] != 102 {
+		t.Fatalf("held: %v, want 255 255 204 102", f[:4])
+	}
+	// The heavy machine outlasts the other, but has a limit too.
+	if f := hold(20000); f[0] != 0 || f[1] != 0 || f[2] != 204 || f[3] != 102 {
+		t.Fatalf("held 21 s: %v, want 0 0 204 102", f[:4])
+	}
+	if f := hold(45000); f[2] != 0 || f[3] != 0 {
+		t.Fatalf("held over a minute: %v, want 0 0", f[2:4])
+	}
+	c.add(3000)
+	hold(1000)
+	e.Live([]string{"heavy"}, map[string]int{"fog": 0})
+	if f := e.Tick(); f[2] != 0 || f[3] != 0 {
+		t.Fatalf("released: %v, want 0 0", f[2:4])
+	}
+}
