@@ -32,6 +32,12 @@ func main() {
 	port := envOr("PORT", "8080")
 
 	st := store.Open(os.Getenv("MONGO_URI"), envOr("MONGO_DB", "lumieres"), filepath.Join(dataDir, "show.json"), config.Show)
+	soundsDir := filepath.Join(dataDir, "sounds")
+	if n, err := config.InstallSounds(soundsDir, st.Sounds()); err != nil {
+		log.Printf("sons du projet: %v", err)
+	} else if n > 0 {
+		log.Printf("sons du projet installés : %d", n)
+	}
 	en := engine.New()
 	an, err := artnet.New()
 	if err != nil {
@@ -39,7 +45,7 @@ func main() {
 	}
 	cat := catalog.New(dataDir, os.Getenv("UPCITEMDB_KEY"))
 	sp := spotify.New(filepath.Join(dataDir, "spotify.json"), "http://127.0.0.1:"+port+api.SpotifyCallback)
-	srv := api.New(st, en, an, cat, os.Getenv("DMX_GATEWAY_URL"), filepath.Join(dataDir, "sounds"), filepath.Join(dataDir, "tracks"), sp)
+	srv := api.New(st, en, an, cat, os.Getenv("DMX_GATEWAY_URL"), soundsDir, filepath.Join(dataDir, "tracks"), sp)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

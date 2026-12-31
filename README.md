@@ -27,10 +27,10 @@ Scanne ensuite le QR code avec Expo Go. L'app trouve seule le serveur quand il t
 **Sur un autre Mac :** le serveur démarre avec les appareils, les scènes et la salle de `backend/config/show.json` s'il n'a encore ni appareil ni scène. Pour y mettre la configuration actuelle avant un envoi sur GitHub :
 
 ```bash
-cp backend/data/show.json backend/config/show.json
+cp backend/data/show.json backend/config/ && cp backend/data/sounds/* backend/config/sounds/
 ```
 
-Les sons (`backend/data/sounds/`), la liaison Spotify et `backend/.env` ne sont pas sur GitHub : copie les sons à la main et relie Spotify depuis l'app. N'allume qu'un seul serveur à la fois, sinon les deux pilotent la même carte.
+Les sons de `backend/config/sounds/` s'installent aussi au démarrage quand ils manquent. La liaison Spotify et `backend/.env` ne sont pas sur GitHub : relie Spotify depuis l'app. N'allume qu'un seul serveur à la fois, sinon les deux pilotent la même carte.
 
 ## Carte ESP32-S3
 
